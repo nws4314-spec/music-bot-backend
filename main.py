@@ -26,16 +26,16 @@ def extract_audio_url(q):
         'nocheckcertificate': True,
         'default_search': 'ytsearch1',
         'cookiefile': cookie_path if os.path.exists(cookie_path) else None,
-        'sleep_requests': 1.0,
+        'socket_timeout': 30,
+        'retries': 3,
         'extractor_args': {
             'youtube': {
-                'player_client': ['web_creator'], 
-                'player_skip': ['webpage'], 
-                'youtubepot-bgutilhttp:base_url': 'https://pot-provider-d3ow.onrender.com'
+                'player_client': ['ios', 'android', 'web_creator'], 
+                'youtubepot-bgutilhttp:base_url': 'https://pot-provider-d3ow.onrender.com',
+                'youtubepot-bgutilhttp:http_headers': {},
             }
         }
     }
-    
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(q, download=False)
         video_info = info['entries'][0] if 'entries' in info and len(info['entries']) > 0 else info
