@@ -17,25 +17,22 @@ app.add_middleware(
 )
 
 def extract_audio_url(q):
-    cookie_path = "/etc/secrets/cookies.txt"
-    
     ydl_opts = {
         'format': 'bestaudio[ext=m4a]/bestaudio', 
         'quiet': True, 
         'noplaylist': True, 
         'nocheckcertificate': True,
         'default_search': 'ytsearch1',
-        'cookiefile': cookie_path if os.path.exists(cookie_path) else None,
         'socket_timeout': 30,
         'retries': 3,
         'extractor_args': {
             'youtube': {
-                'player_client': ['ios', 'android', 'web_creator'], 
-                'youtubepot-bgutilhttp:base_url': 'https://pot-provider-d3ow.onrender.com',
-                'youtubepot-bgutilhttp:http_headers': {},
+                # Домашний IP обычно не банят, поэтому этих клиентов достаточно
+                'player_client': ['ios', 'android', 'web_creator']
             }
         }
     }
+    
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(q, download=False)
         video_info = info['entries'][0] if 'entries' in info and len(info['entries']) > 0 else info
@@ -153,10 +150,6 @@ async def stream_audio(q: str, request: Request):
     except Exception as e:
         print(f"Stream Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
-@app.get("/ping")
-def ping():
-    return {"status": "alive"}
 
 if __name__ == "__main__":
     import uvicorn
