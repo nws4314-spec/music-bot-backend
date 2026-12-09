@@ -8,7 +8,6 @@ from fastapi.concurrency import run_in_threadpool
 
 app = FastAPI()
 
-# Correct CORS setup to prevent browser blocking
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -17,7 +16,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Cache for URLs to speed up playback of the same tracks
+url_cache = {}
+
 def extract_audio_url(q):
+    if q in url_cache:
+        print(f"Cache hit for: {q}")
+        return url_cache[q]
+
     ydl_opts = {
         'format': 'bestaudio[ext=m4a]/bestaudio', 
         'quiet': True, 
@@ -33,10 +39,15 @@ def extract_audio_url(q):
         }
     }
     
+    print(f"Extracting URL for: {q}")
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(q, download=False)
         video_info = info['entries'][0] if 'entries' in info and len(info['entries']) > 0 else info
-        return video_info['url']
+        audio_url = video_info['url']
+        
+        # Save to cache
+        url_cache[q] = audio_url
+        return audio_url
 
 @app.get("/api/search")
 async def search_songs(q: str, type: str = "song"):
@@ -120,10 +131,8 @@ async def stream_audio(q: str, request: Request):
     try:
         print(f"Streaming request: {q}")
         
-        # Extract audio url in threadpool to avoid blocking the server
         audio_url = await run_in_threadpool(extract_audio_url, q)
 
-        # Forward range header from client (needed for iOS/Safari)
         req_headers = {"Range": request.headers.get("range", "bytes=0-")}
 
         client = httpx.AsyncClient()
@@ -133,7 +142,7 @@ async def stream_audio(q: str, request: Request):
         headers = {
             "Accept-Ranges": "bytes",
             "Content-Type": "audio/mp4",
-            "Access-Control-Allow-Origin": "*" # Ensure stream also has CORS
+            "Access-Control-Allow-Origin": "*"
         }
         if "content-range" in resp.headers:
             headers["Content-Range"] = resp.headers["content-range"]
