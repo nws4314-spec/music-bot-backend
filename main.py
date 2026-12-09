@@ -32,6 +32,7 @@ def extract_audio_url(q):
         'default_search': 'ytsearch1',
         'socket_timeout': 30,
         'retries': 3,
+        'source_address': '0.0.0.0', # <--- Принудительно используем IPv4 для Zapret
         'extractor_args': {
             'youtube': {
                 'player_client': ['ios', 'android', 'web_creator']
@@ -45,7 +46,6 @@ def extract_audio_url(q):
         video_info = info['entries'][0] if 'entries' in info and len(info['entries']) > 0 else info
         audio_url = video_info['url']
         
-        # Save to cache
         url_cache[q] = audio_url
         return audio_url
 
