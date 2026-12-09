@@ -1,3 +1,4 @@
+import os
 import yt_dlp
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -16,12 +17,15 @@ app.add_middleware(
 )
 
 def extract_audio_url(q):
+    cookie_path = "/etc/secrets/cookies.txt"
+    
     ydl_opts = {
         'format': 'bestaudio[ext=m4a]/bestaudio', 
         'quiet': True, 
         'noplaylist': True, 
         'nocheckcertificate': True,
         'default_search': 'ytsearch1',
+        'cookiefile': cookie_path if os.path.exists(cookie_path) else None,
         'extractor_args': {
             'youtube': {
                 'player_client': ['tv', 'mweb', 'web_safari']
@@ -113,18 +117,16 @@ async def get_album_tracks(collection_id: int):
 @app.get("/api/stream")
 async def stream_audio(q: str, request: Request):
     try:
-        print(f"Streaming: {q}")
-        # Run yt-dlp in threadpool so it doesn't block the server
+        print(f"Streaming request: {q}")
+        
         audio_url = await run_in_threadpool(extract_audio_url, q)
 
-        # Forward Range headers from client (iOS requires this)
         req_headers = {"Range": request.headers.get("range", "bytes=0-")}
 
         client = httpx.AsyncClient()
         req = client.build_request("GET", audio_url, headers=req_headers)
         resp = await client.send(req, stream=True)
 
-        # Send proper headers back to Telegram/Safari
         headers = {
             "Accept-Ranges": "bytes",
             "Content-Type": "audio/mp4",
