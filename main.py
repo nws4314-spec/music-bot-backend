@@ -24,7 +24,7 @@ def extract_audio_url(q):
         'default_search': 'ytsearch1',
         'extractor_args': {
             'youtube': {
-                'player_client': ['ios', 'android', 'mweb']
+                'player_client': ['tv', 'mweb', 'web_safari']
             }
         }
     }
