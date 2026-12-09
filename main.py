@@ -29,12 +29,13 @@ def extract_audio_url(q):
         'sleep_requests': 1.0,
         'extractor_args': {
             'youtube': {
-                'player_client': ['web_creator', 'android_vr', 'mweb'],
-                # Connecting to your deployed POT provider
+                'player_client': ['web_creator'], 
+                'player_skip': ['webpage'], 
                 'youtubepot-bgutilhttp:base_url': 'https://pot-provider-d3ow.onrender.com'
             }
         }
     }
+    
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(q, download=False)
         video_info = info['entries'][0] if 'entries' in info and len(info['entries']) > 0 else info
