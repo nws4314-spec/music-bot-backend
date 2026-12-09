@@ -1,10 +1,13 @@
 import os
-import yt_dlp
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
+import re
+
+# Импортируем наш новый парсер
+from pars_hitmotop.entered_tracks import EnteredTrack
 
 app = FastAPI()
 
@@ -16,132 +19,59 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Cache for URLs to speed up playback of the same tracks
-url_cache = {}
-
-def extract_audio_url(q):
-    if q in url_cache:
-        print(f"Cache hit for: {q}")
-        return url_cache[q]
-
-    ydl_opts = {
-        'format': 'bestaudio[ext=m4a]/bestaudio', 
-        'quiet': True, 
-        'noplaylist': True, 
-        'nocheckcertificate': True,
-        'default_search': 'ytsearch1',
-        'socket_timeout': 30,
-        'retries': 3,
-        'source_address': '0.0.0.0', # <--- Принудительно используем IPv4 для Zapret
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['ios', 'android', 'web_creator']
-            }
-        }
-    }
-    
-    print(f"Extracting URL for: {q}")
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(q, download=False)
-        video_info = info['entries'][0] if 'entries' in info and len(info['entries']) > 0 else info
-        audio_url = video_info['url']
+# --- НОВАЯ ФУНКЦИЯ ПОИСКА ЧЕРЕЗ HITMO ---
+def search_hitmo(query: str):
+    try:
+        # Ищем 15 треков по запросу
+        result = EnteredTrack(query, 15)
         
-        url_cache[q] = audio_url
-        return audio_url
+        tracks = []
+        for track in result:
+            # Пропускаем треки без прямой ссылки
+            if not track.direct_download_link:
+                continue
+                
+            # Очищаем название от лишнего мусора для красоты
+            clean_title = re.sub(r'[\(\[].*?[\)\]]', '', track.get_title).strip()
+            
+            tracks.append({
+                "id": track.get_url_track, # Используем URL как ID
+                "title": clean_title,
+                "artist": track.get_author,
+                "album": "Hitmo", # У парсера нет поля альбома
+                "cover": track.get_picture_url,
+                "query": track.direct_download_link, # ТУТ САМАЯ ВАЖНАЯ ЧАСТЬ - ПРЯМАЯ ССЫЛКА
+                "duration_ms": track.get_duration * 1000 # Переводим в мс для совместимости
+            })
+        return tracks
+    except Exception as e:
+        print(f"Hitmo Parse Error: {e}")
+        return []
 
+# --- API ЭНДПОИНТЫ ---
 @app.get("/api/search")
-async def search_songs(q: str, type: str = "song"):
-    entity = "song"
-    if type == "album": entity = "album"
-    elif type == "artist": entity = "musicArtist"
-
-    url = f"https://itunes.apple.com/search?term={q}&entity={entity}&media=music&limit=30&country=US"
-    
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url)
-            data = response.json()
-            
-            results = []
-            for item in data.get("results", []):
-                if "artworkUrl100" not in item: continue
-                
-                cover = item["artworkUrl100"].replace("100x100bb", "600x600bb")
-                
-                if type == "song":
-                    if "previewUrl" not in item: continue
-                    results.append({
-                        "id": item["trackId"],
-                        "title": item["trackName"],
-                        "artist": item["artistName"],
-                        "album": item["collectionName"],
-                        "cover": cover,
-                        "query": f'{item["artistName"]} - {item["trackName"]} audio',
-                        "duration_ms": item.get("trackTimeMillis", 0)
-                    })
-                elif type == "album":
-                    results.append({
-                        "id": item["collectionId"],
-                        "title": item["collectionName"],
-                        "artist": item["artistName"],
-                        "cover": cover,
-                        "trackCount": item.get("trackCount", 0)
-                    })
-                elif type == "artist":
-                    results.append({
-                        "id": item["artistId"],
-                        "title": item["artistName"],
-                        "artist": "Artist",
-                        "cover": "https://ui-avatars.com/api/?name=" + item["artistName"].replace(" ", "+") + "&background=random&color=fff&size=300"
-                    })
-            
-            return {"results": results}
-            
-    except Exception as e:
-        print(f"Search Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.get("/api/album_tracks")
-async def get_album_tracks(collection_id: int):
-    url = f"https://itunes.apple.com/lookup?id={collection_id}&entity=song&country=US"
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url)
-            data = response.json()
-            
-            tracks = []
-            for item in data.get("results", [])[1:]:
-                if "previewUrl" not in item: continue
-                tracks.append({
-                    "id": item["trackId"],
-                    "title": item["trackName"],
-                    "artist": item["artistName"],
-                    "album": item["collectionName"],
-                    "cover": item["artworkUrl100"].replace("100x100bb", "600x600bb"),
-                    "query": f'{item["artistName"]} - {item["trackName"]} audio',
-                    "trackNumber": item.get("trackNumber", 0)
-                })
-            return {"tracks": tracks}
-    except Exception as e:
-        print(f"Album Tracks Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+async def search_songs(q: str):
+    # Запускаем парсинг в отдельном потоке, чтобы не блокировать сервер
+    results = await run_in_threadpool(search_hitmo, q)
+    return {"results": results}
 
 @app.get("/api/stream")
-async def stream_audio(q: str, request: Request):
+async def stream_audio(url: str, request: Request):
     try:
-        print(f"Streaming request: {q}")
+        print(f"Streaming from Hitmo: {url}")
         
-        audio_url = await run_in_threadpool(extract_audio_url, q)
-
+        # Получаем заголовок Range от клиента
         req_headers = {"Range": request.headers.get("range", "bytes=0-")}
 
-        client = httpx.AsyncClient()
-        req = client.build_request("GET", audio_url, headers=req_headers)
+        # Создаем клиент для стриминга
+        client = httpx.AsyncClient(timeout=30.0)
+        req = client.build_request("GET", url, headers=req_headers)
         resp = await client.send(req, stream=True)
 
+        # Формируем правильные заголовки для аудио
         headers = {
             "Accept-Ranges": "bytes",
-            "Content-Type": "audio/mp4",
+            "Content-Type": "audio/mpeg", # Hitmo отдает MP3
             "Access-Control-Allow-Origin": "*"
         }
         if "content-range" in resp.headers:
@@ -149,6 +79,7 @@ async def stream_audio(q: str, request: Request):
         if "content-length" in resp.headers:
             headers["Content-Length"] = resp.headers["content-length"]
 
+        # Генератор для передачи данных
         async def stream_generator():
             try:
                 async for chunk in resp.aiter_bytes():
