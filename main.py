@@ -8,10 +8,11 @@ from fastapi.concurrency import run_in_threadpool
 
 app = FastAPI()
 
+# Correct CORS setup to prevent browser blocking
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -27,7 +28,6 @@ def extract_audio_url(q):
         'retries': 3,
         'extractor_args': {
             'youtube': {
-                # Домашний IP обычно не банят, поэтому этих клиентов достаточно
                 'player_client': ['ios', 'android', 'web_creator']
             }
         }
@@ -120,8 +120,10 @@ async def stream_audio(q: str, request: Request):
     try:
         print(f"Streaming request: {q}")
         
+        # Extract audio url in threadpool to avoid blocking the server
         audio_url = await run_in_threadpool(extract_audio_url, q)
 
+        # Forward range header from client (needed for iOS/Safari)
         req_headers = {"Range": request.headers.get("range", "bytes=0-")}
 
         client = httpx.AsyncClient()
@@ -131,6 +133,7 @@ async def stream_audio(q: str, request: Request):
         headers = {
             "Accept-Ranges": "bytes",
             "Content-Type": "audio/mp4",
+            "Access-Control-Allow-Origin": "*" # Ensure stream also has CORS
         }
         if "content-range" in resp.headers:
             headers["Content-Range"] = resp.headers["content-range"]
@@ -150,6 +153,10 @@ async def stream_audio(q: str, request: Request):
     except Exception as e:
         print(f"Stream Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/ping")
+def ping():
+    return {"status": "alive"}
 
 if __name__ == "__main__":
     import uvicorn
