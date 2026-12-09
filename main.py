@@ -1,13 +1,10 @@
 import os
+import yt_dlp
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
-import re
-
-# Импортируем наш новый парсер
-from pars_hitmotop.entered_tracks import EnteredTrack
 
 app = FastAPI()
 
@@ -19,59 +16,76 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# --- НОВАЯ ФУНКЦИЯ ПОИСКА ЧЕРЕЗ HITMO ---
-def search_hitmo(query: str):
+url_cache = {}
+
+def search_soundcloud(q: str):
+    ydl_opts = {
+        'quiet': True,
+        'extract_flat': True,
+        'default_search': 'scsearch10', # Ищем 10 треков в SoundCloud
+        'noplaylist': True,
+    }
     try:
-        # Ищем 15 треков по запросу
-        result = EnteredTrack(query, 15)
-        
-        tracks = []
-        for track in result:
-            # Пропускаем треки без прямой ссылки
-            if not track.direct_download_link:
-                continue
-                
-            # Очищаем название от лишнего мусора для красоты
-            clean_title = re.sub(r'[\(\[].*?[\)\]]', '', track.get_title).strip()
-            
-            tracks.append({
-                "id": track.get_url_track, # Используем URL как ID
-                "title": clean_title,
-                "artist": track.get_author,
-                "album": "Hitmo", # У парсера нет поля альбома
-                "cover": track.get_picture_url,
-                "query": track.direct_download_link, # ТУТ САМАЯ ВАЖНАЯ ЧАСТЬ - ПРЯМАЯ ССЫЛКА
-                "duration_ms": track.get_duration * 1000 # Переводим в мс для совместимости
-            })
-        return tracks
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(q, download=False)
+            results = []
+            for entry in info.get('entries', []):
+                if entry:
+                    # В SoundCloud обложек часто нет, ставим заглушку
+                    thumbnail = entry.get('thumbnails')
+                    cover = thumbnail[-1].get('url') if thumbnail else "https://via.placeholder.com/600?text=SoundCloud"
+                    
+                    results.append({
+                        "id": entry.get('id'),
+                        "title": entry.get('title'),
+                        "artist": entry.get('uploader', 'Unknown Artist'),
+                        "album": "SoundCloud",
+                        "cover": cover,
+                        "url": entry.get('webpage_url'), # Ссылка на страницу трека
+                        "duration_ms": entry.get('duration', 0) * 1000
+                    })
+            return results
     except Exception as e:
-        print(f"Hitmo Parse Error: {e}")
+        print(f"Search Error: {e}")
         return []
 
-# --- API ЭНДПОИНТЫ ---
+def extract_stream_url(track_url):
+    if track_url in url_cache:
+        return url_cache[track_url]
+        
+    ydl_opts = {
+        'format': 'bestaudio/best',
+        'quiet': True,
+        'noplaylist': True,
+        'nocheckcertificate': True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(track_url, download=False)
+        audio_url = info['url']
+        url_cache[track_url] = audio_url
+        return audio_url
+
 @app.get("/api/search")
 async def search_songs(q: str):
-    # Запускаем парсинг в отдельном потоке, чтобы не блокировать сервер
-    results = await run_in_threadpool(search_hitmo, q)
+    results = await run_in_threadpool(search_soundcloud, q)
     return {"results": results}
 
 @app.get("/api/stream")
 async def stream_audio(url: str, request: Request):
     try:
-        print(f"Streaming from Hitmo: {url}")
+        print(f"Streaming from SoundCloud: {url}")
         
-        # Получаем заголовок Range от клиента
-        req_headers = {"Range": request.headers.get("range", "bytes=0-")}
+        # Получаем прямую ссылку на аудио
+        audio_url = await run_in_threadpool(extract_stream_url, url)
 
-        # Создаем клиент для стриминга
+        req_headers = {"Range": request.headers.get("range", "bytes=0-")}
         client = httpx.AsyncClient(timeout=30.0)
-        req = client.build_request("GET", url, headers=req_headers)
+        req = client.build_request("GET", audio_url, headers=req_headers)
         resp = await client.send(req, stream=True)
 
-        # Формируем правильные заголовки для аудио
         headers = {
             "Accept-Ranges": "bytes",
-            "Content-Type": "audio/mpeg", # Hitmo отдает MP3
+            "Content-Type": "audio/mpeg",
             "Access-Control-Allow-Origin": "*"
         }
         if "content-range" in resp.headers:
@@ -79,7 +93,6 @@ async def stream_audio(url: str, request: Request):
         if "content-length" in resp.headers:
             headers["Content-Length"] = resp.headers["content-length"]
 
-        # Генератор для передачи данных
         async def stream_generator():
             try:
                 async for chunk in resp.aiter_bytes():
