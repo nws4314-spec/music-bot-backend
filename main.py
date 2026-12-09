@@ -26,9 +26,12 @@ def extract_audio_url(q):
         'nocheckcertificate': True,
         'default_search': 'ytsearch1',
         'cookiefile': cookie_path if os.path.exists(cookie_path) else None,
+        'sleep_requests': 1.0,
         'extractor_args': {
             'youtube': {
-                'player_client': ['tv', 'mweb', 'web_safari']
+                'player_client': ['web_creator', 'android_vr', 'mweb'],
+                # Connecting to your deployed POT provider
+                'youtubepot-bgutilhttp:base_url': 'https://pot-provider-d3ow.onrender.com'
             }
         }
     }
