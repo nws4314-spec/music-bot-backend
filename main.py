@@ -1,9 +1,8 @@
 import yt_dlp
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-import time
 
 app = FastAPI()
 
@@ -14,8 +13,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-url_cache = {}
 
 @app.get("/api/search")
 async def search_songs(q: str, type: str = "song"):
@@ -97,16 +94,22 @@ async def get_album_tracks(collection_id: int):
 @app.get("/api/stream")
 async def stream_audio(q: str):
     try:
-        # Force m4a format for Apple/Android compatibility
+        # Using player_client ios/android bypasses some YouTube bot blocks
         ydl_opts = {
             'format': 'bestaudio[ext=m4a]/bestaudio', 
             'quiet': True, 
             'noplaylist': True, 
             'nocheckcertificate': True,
-            'default_search': 'ytsearch1' 
+            'default_search': 'ytsearch1',
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['ios', 'android']
+                }
+            }
         }
         
-        print(f"Streaming: {q}")
+        print(f"Streaming request for: {q}")
+        
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(q, download=False)
             
@@ -117,22 +120,34 @@ async def stream_audio(q: str):
 
             audio_url = video_info['url'] if 'url' in video_info else video_info['formats'][-1]['url']
             
-            # Proxy stream to avoid Telegram blocking direct YouTube links
+            # Get headers from the direct YouTube URL to pass to the client
+            async with httpx.AsyncClient() as client:
+                head_req = await client.head(audio_url)
+                content_length = head_req.headers.get('content-length')
+                content_type = head_req.headers.get('content-type', 'audio/mp4')
+
             async def stream_generator():
                 async with httpx.AsyncClient() as client:
-                    headers = {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                        'Range': 'bytes=0-'
-                    }
-                    async with client.stream("GET", audio_url, headers=headers) as response:
+                    async with client.stream("GET", audio_url) as response:
                         async for chunk in response.aiter_bytes():
                             yield chunk
 
-            return StreamingResponse(stream_generator(), media_type="audio/mp4")
+            headers = {
+                "Accept-Ranges": "bytes",
+                "Content-Type": content_type,
+            }
+            if content_length:
+                headers["Content-Length"] = content_length
+
+            return StreamingResponse(stream_generator(), headers=headers)
 
     except Exception as e:
         print(f"Stream Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/ping")
+def ping():
+    return {"status": "alive"}
 
 if __name__ == "__main__":
     import uvicorn
