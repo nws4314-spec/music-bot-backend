@@ -1,10 +1,7 @@
-import os
-import yt_dlp
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.concurrency import run_in_threadpool
 
 app = FastAPI()
 
@@ -16,76 +13,107 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-url_cache = {}
+@app.get("/api/search")
+async def search_songs(q: str, type: str = "song"):
+    entity = "song"
+    if type == "album":
+        entity = "album"
+    elif type == "artist":
+        entity = "musicArtist"
 
-def search_soundcloud(q: str):
-    ydl_opts = {
-        'quiet': True,
-        'extract_flat': True,
-        'default_search': 'scsearch10', # Ищем 10 треков в SoundCloud
-        'noplaylist': True,
-    }
+    url = f"https://itunes.apple.com/search?term={q}&entity={entity}&media=music&limit=30&country=US"
+
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(q, download=False)
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(url)
+            data = response.json()
+
             results = []
-            for entry in info.get('entries', []):
-                if entry:
-                    # В SoundCloud обложек часто нет, ставим заглушку
-                    thumbnail = entry.get('thumbnails')
-                    cover = thumbnail[-1].get('url') if thumbnail else "https://via.placeholder.com/600?text=SoundCloud"
-                    
+            for item in data.get("results", []):
+                if "artworkUrl100" not in item:
+                    continue
+
+                cover = item["artworkUrl100"].replace("100x100bb", "600x600bb")
+
+                if type == "song":
+                    preview = item.get("previewUrl")
+                    if not preview:
+                        continue
                     results.append({
-                        "id": entry.get('id'),
-                        "title": entry.get('title'),
-                        "artist": entry.get('uploader', 'Unknown Artist'),
-                        "album": "SoundCloud",
+                        "id": item["trackId"],
+                        "title": item["trackName"],
+                        "artist": item["artistName"],
+                        "album": item.get("collectionName", "Single"),
                         "cover": cover,
-                        "url": entry.get('webpage_url'), # Ссылка на страницу трека
-                        "duration_ms": entry.get('duration', 0) * 1000
+                        "url": preview,
+                        "query": preview,
+                        "duration_ms": item.get("trackTimeMillis", 0)
                     })
-            return results
+                elif type == "album":
+                    results.append({
+                        "id": item["collectionId"],
+                        "title": item["collectionName"],
+                        "artist": item["artistName"],
+                        "cover": cover,
+                        "trackCount": item.get("trackCount", 0)
+                    })
+                elif type == "artist":
+                    results.append({
+                        "id": item["artistId"],
+                        "title": item["artistName"],
+                        "artist": "Artist",
+                        "cover": "https://ui-avatars.com/api/?name=" + item["artistName"].replace(" ", "+") + "&background=random&color=fff&size=300"
+                    })
+
+            return {"results": results}
+
     except Exception as e:
         print(f"Search Error: {e}")
-        return []
+        raise HTTPException(status_code=500, detail=str(e))
 
-def extract_stream_url(track_url):
-    if track_url in url_cache:
-        return url_cache[track_url]
-        
-    ydl_opts = {
-        'format': 'bestaudio/best',
-        'quiet': True,
-        'noplaylist': True,
-        'nocheckcertificate': True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(track_url, download=False)
-        audio_url = info['url']
-        url_cache[track_url] = audio_url
-        return audio_url
 
-@app.get("/api/search")
-async def search_songs(q: str):
-    results = await run_in_threadpool(search_soundcloud, q)
-    return {"results": results}
+@app.get("/api/album_tracks")
+async def get_album_tracks(collection_id: int):
+    url = f"https://itunes.apple.com/lookup?id={collection_id}&entity=song&country=US"
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(url)
+            data = response.json()
+
+            tracks = []
+            for item in data.get("results", [])[1:]:
+                preview = item.get("previewUrl")
+                if not preview:
+                    continue
+                tracks.append({
+                    "id": item["trackId"],
+                    "title": item["trackName"],
+                    "artist": item["artistName"],
+                    "album": item.get("collectionName", "Album"),
+                    "cover": item["artworkUrl100"].replace("100x100bb", "600x600bb"),
+                    "url": preview,
+                    "trackNumber": item.get("trackNumber", 0)
+                })
+            return {"tracks": tracks}
+    except Exception as e:
+        print(f"Album Tracks Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.get("/api/stream")
 async def stream_audio(url: str, request: Request):
     try:
-        print(f"Streaming from SoundCloud: {url}")
-        
-        # Получаем прямую ссылку на аудио
-        audio_url = await run_in_threadpool(extract_stream_url, url)
+        print(f"Streaming: {url}")
+        range_header = request.headers.get("range", "bytes=0-")
 
-        req_headers = {"Range": request.headers.get("range", "bytes=0-")}
-        client = httpx.AsyncClient(timeout=30.0)
-        req = client.build_request("GET", audio_url, headers=req_headers)
+        client = httpx.AsyncClient(timeout=20.0)
+        req = client.build_request("GET", url, headers={"Range": range_header})
         resp = await client.send(req, stream=True)
 
+        content_type = resp.headers.get("content-type", "audio/mp4")
         headers = {
             "Accept-Ranges": "bytes",
-            "Content-Type": "audio/mpeg",
+            "Content-Type": content_type,
             "Access-Control-Allow-Origin": "*"
         }
         if "content-range" in resp.headers:
@@ -107,9 +135,11 @@ async def stream_audio(url: str, request: Request):
         print(f"Stream Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.get("/ping")
 def ping():
     return {"status": "alive"}
+
 
 if __name__ == "__main__":
     import uvicorn
