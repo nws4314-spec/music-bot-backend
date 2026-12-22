@@ -1,5 +1,7 @@
 import os
 import time
+import json
+import asyncio
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -17,8 +19,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Telegram bot token from BotFather (or env variable BOT_TOKEN overrides it)
+# Telegram bot token from BotFather
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9115670177:AAGHG9IrgvtXWWtT9p1tIhvqeK88SBypmQQ")
+
+# URL of your GitHub Pages frontend (must be HTTPS and public)
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://nws4314-spec.github.io/MusicGram/")
 
 YANDEX_TOKEN = os.getenv("YANDEX_TOKEN", "")
 
@@ -60,7 +65,17 @@ def cover_url(uri):
 def track_to_dict(track):
     artists = getattr(track, "artists", []) or []
     artist_names = ", ".join([a.name for a in artists if getattr(a, "name", None)]) or "Unknown Artist"
-    main_artist_id = artists[0].id if artists and getattr(artists[0], "id", None) else None
+
+    main_artist_id = None
+    if artists and getattr(artists[0], "id", None):
+        main_artist_id = artists[0].id
+    else:
+        albums_tmp = getattr(track, "albums", []) or []
+        if albums_tmp and getattr(albums_tmp[0], "artists", None):
+            album_artists = albums_tmp[0].artists
+            if album_artists and getattr(album_artists[0], "id", None):
+                main_artist_id = album_artists[0].id
+
     albums = getattr(track, "albums", []) or []
     album_title = albums[0].title if albums and getattr(albums[0], "title", None) else "Yandex Music"
     album_id = albums[0].id if albums and getattr(albums[0], "id", None) else None
@@ -92,20 +107,44 @@ def album_to_dict(album):
     }
 
 
-def do_search(query, limit=25):
+def do_search(query, limit=50):
     if not client:
         return []
-    try:
-        res = client.search(query, type_="track")
-        tracks_obj = getattr(res, "tracks", None)
-        tracks = getattr(tracks_obj, "results", None) or []
-        out = []
-        for t in tracks[:limit]:
-            out.append(track_to_dict(t))
-        return out
-    except Exception as e:
-        print("Yandex search error:", e)
-        return []
+
+    queries = [query.strip()]
+    if " - " in query:
+        parts = query.split(" - ", 1)
+        queries.append(parts[1].strip())
+        queries.append(f"{parts[0].strip()} {parts[1].strip()}")
+
+    out = []
+    seen = set()
+
+    for q in queries:
+        if not q:
+            continue
+        for page in (0, 1, 2):
+            if len(out) >= limit:
+                break
+            try:
+                res = client.search(q, type_="track", nocorrect=True, page=page)
+                tracks_obj = getattr(res, "tracks", None)
+                tracks = getattr(tracks_obj, "results", None) or []
+                if not tracks:
+                    break
+                for t in tracks:
+                    d = track_to_dict(t)
+                    key = d.get("id")
+                    if key and key not in seen:
+                        seen.add(key)
+                        out.append(d)
+            except Exception as e:
+                print("Yandex search error:", e)
+                break
+        if len(out) >= limit:
+            break
+
+    return out[:limit]
 
 
 def do_get_direct_url(track_id):
@@ -117,24 +156,53 @@ def do_get_direct_url(track_id):
     if not client:
         raise Exception("Yandex client not initialized")
 
-    infos = client.tracks_download_info(track_id, get_direct_links=True)
     best = None
-    for info in infos or []:
-        link = getattr(info, "direct_link", None)
-        if not link and hasattr(info, "get_direct_link"):
-            try:
-                link = info.get_direct_link()
-            except Exception:
-                link = None
-        if not link:
-            continue
-        codec = (getattr(info, "codec", "") or "").lower()
-        bitrate = getattr(info, "bitrate_in_kbps", 0) or 0
-        score = bitrate + (100 if codec == "mp3" else 0)
-        if best is None or score > best[0]:
-            best = (score, link)
+    try:
+        infos = client.tracks_download_info(track_id, get_direct_links=True)
+        for info in infos or []:
+            link = getattr(info, "direct_link", None)
+            if not link and hasattr(info, "get_direct_link"):
+                try:
+                    link = info.get_direct_link()
+                except Exception:
+                    link = None
+            if not link:
+                continue
+            codec = (getattr(info, "codec", "") or "").lower()
+            bitrate = getattr(info, "bitrate_in_kbps", 0) or 0
+            score = bitrate + (100 if codec == "mp3" else 0)
+            if best is None or score > best[0]:
+                best = (score, link)
+    except Exception as e:
+        print("tracks_download_info error:", e)
 
-    if not best:
+    if best is None:
+        try:
+            file_info = client.tracks_file_info(track_id)
+            items = file_info if isinstance(file_info, (list, tuple)) else [file_info]
+            for it in items:
+                url = getattr(it, "url", None)
+                if url:
+                    best = (0, url)
+                    break
+        except Exception as e:
+            print("tracks_file_info fallback error:", e)
+
+    if best is None:
+        try:
+            tracks = client.tracks([track_id])
+            if tracks:
+                t = tracks[0]
+                infos = t.get_download_info() or []
+                for info in infos:
+                    url = info.get_direct_link()
+                    if url:
+                        best = (0, url)
+                        break
+        except Exception as e:
+            print("track get_download_info fallback error:", e)
+
+    if best is None:
         raise Exception("No direct download link found")
 
     url = best[1]
@@ -178,7 +246,7 @@ def do_artist(artist_id):
             at = client.artists_tracks(artist_id)
             tracks = getattr(at, "tracks", []) or []
             albums_raw = getattr(at, "albums", []) or []
-            for t in tracks[:30]:
+            for t in tracks[:40]:
                 popular_tracks.append(track_to_dict(t))
             for al in albums_raw[:20]:
                 albums.append(album_to_dict(al))
@@ -224,32 +292,112 @@ def do_mix(artists_csv):
     if not client:
         return []
 
-    # 1) Try Yandex My Wave (Rotor)
     try:
         res = client.rotor_station_tracks("user:onyourwave")
         items = getattr(res, "sequence", res) or []
         wave_tracks = []
+        seen = set()
         for it in items:
             t = getattr(it, "track", it)
             if t and getattr(t, "id", None):
-                wave_tracks.append(track_to_dict(t))
+                d = track_to_dict(t)
+                if d["id"] not in seen:
+                    seen.add(d["id"])
+                    wave_tracks.append(d)
         if wave_tracks:
             return wave_tracks[:30]
     except Exception as e:
         print("Rotor wave unavailable, fallback:", e)
 
-    # 2) Fallback: search top tracks by artists from history/likes
     artist_list = [a.strip() for a in (artists_csv or "").split(",") if a.strip()]
     out = []
     seen = set()
     for artist in artist_list[:6]:
-        tracks = do_search(artist, 8)
+        tracks = do_search(artist, 10)
         for t in tracks:
             key = t.get("id")
             if key and key not in seen:
                 seen.add(key)
                 out.append(t)
     return out[:30]
+
+
+# --- TELEGRAM BOT HELPERS ---
+async def tg_set_menu_button():
+    if not BOT_TOKEN:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as hc:
+            r = await hc.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/setChatMenuButton",
+                json={
+                    "menu_button": {
+                        "type": "web_app",
+                        "text": "Открыть MusicGram",
+                        "web_app": {"url": WEBAPP_URL},
+                    }
+                },
+            )
+            print("setChatMenuButton:", r.status_code, r.text[:200])
+    except Exception as e:
+        print("setChatMenuButton error:", e)
+
+
+async def tg_send_start(chat_id):
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as hc:
+            await hc.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={
+                    "chat_id": chat_id,
+                    "text": "Нажми кнопку ниже, чтобы открыть MusicGram:",
+                    "reply_markup": {
+                        "inline_keyboard": [[
+                            {"text": "🎵 Открыть MusicGram", "web_app": {"url": WEBAPP_URL}}
+                        ]]
+                    },
+                },
+            )
+    except Exception as e:
+        print("sendMessage error:", e)
+
+
+async def tg_polling_loop():
+    if not BOT_TOKEN:
+        return
+    offset = None
+    await asyncio.sleep(2)
+    await tg_set_menu_button()
+    while True:
+        try:
+            params = {"timeout": 25}
+            if offset is not None:
+                params["offset"] = offset
+            async with httpx.AsyncClient(timeout=35.0) as hc:
+                r = await hc.get(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
+                    params=params,
+                )
+                data = r.json()
+                for upd in data.get("result", []):
+                    offset = upd["update_id"] + 1
+                    msg = upd.get("message")
+                    if not msg:
+                        continue
+                    text = (msg.get("text") or "").strip()
+                    chat_id = msg.get("chat", {}).get("id")
+                    if text.startswith("/start") and chat_id:
+                        await tg_send_start(chat_id)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print("tg polling error:", e)
+            await asyncio.sleep(3)
+
+
+@app.on_event("startup")
+async def on_startup():
+    asyncio.create_task(tg_polling_loop())
 
 
 @app.get("/api/status")
@@ -259,12 +407,13 @@ def status():
         "yandex_ready": client is not None,
         "yandex_token_set": bool(YANDEX_TOKEN),
         "bot_token_set": bool(BOT_TOKEN),
+        "webapp_url": WEBAPP_URL,
     }
 
 
 @app.get("/api/search")
 async def search_songs(q: str):
-    results = await run_in_threadpool(do_search, q, 25)
+    results = await run_in_threadpool(do_search, q, 50)
     return {"results": results}
 
 
