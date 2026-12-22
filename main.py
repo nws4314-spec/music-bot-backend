@@ -1,7 +1,10 @@
+import os
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.concurrency import run_in_threadpool
+from vkpymusic import Service, TokenReceiver
 
 app = FastAPI()
 
@@ -13,107 +16,71 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# --- ИНИЦИАЛИЗАЦИЯ VK ---
+# В продакшене лучше задать VK_TOKEN и VK_USER_AGENT в переменных окружения
+VK_TOKEN = os.getenv("VK_TOKEN")
+VK_USER_AGENT = os.getenv("VK_USER_AGENT")
+
+if VK_TOKEN and VK_USER_AGENT:
+    service = Service(VK_USER_AGENT, VK_TOKEN)
+else:
+    # Запасной вариант — авторизация через логин/пароль (для локального теста)
+    # При первом запуске вызовет TokenReceiver (нужен ввод телефона/пароля/SMS)
+    print("VK_TOKEN not set. Trying to use TokenReceiver (interactive)...")
+    # Для простоты закомментируем интерактивный ввод, чтобы сервер не висел
+    # В реальной ситуации лучше использовать готовый токен
+    service = None
+    print("WARNING: VK service not initialized. Set VK_TOKEN and VK_USER_AGENT.")
+
+def search_vk(query: str, limit: int = 20):
+    if not service:
+        return []
+    try:
+        songs = service.search_songs_by_text(query, limit)
+        results = []
+        for song in songs:
+            results.append({
+                "id": song.id,
+                "title": song.title,
+                "artist": song.artist,
+                "album": song.album if hasattr(song, 'album') else 'VK',
+                "cover": song.cover_url if hasattr(song, 'cover_url') else "",
+                "url": song.url,  # прямая ссылка на mp3
+                "lyrics_id": getattr(song, 'lyrics_id', None),
+                "duration_ms": getattr(song, 'duration', 0) * 1000
+            })
+        return results
+    except Exception as e:
+        print(f"VK search error: {e}")
+        return []
+
 @app.get("/api/search")
-async def search_songs(q: str, type: str = "song"):
-    entity = "song"
-    if type == "album":
-        entity = "album"
-    elif type == "artist":
-        entity = "musicArtist"
+async def search_songs(q: str, limit: int = 20):
+    results = await run_in_threadpool(search_vk, q, limit)
+    return {"results": results}
 
-    url = f"https://itunes.apple.com/search?term={q}&entity={entity}&media=music&limit=30&country=US"
-
+@app.get("/api/lyrics")
+async def get_lyrics(lyrics_id: int):
+    if not service:
+        raise HTTPException(status_code=500, detail="VK not initialized")
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            response = await client.get(url)
-            data = response.json()
-
-            results = []
-            for item in data.get("results", []):
-                if "artworkUrl100" not in item:
-                    continue
-
-                cover = item["artworkUrl100"].replace("100x100bb", "600x600bb")
-
-                if type == "song":
-                    preview = item.get("previewUrl")
-                    if not preview:
-                        continue
-                    results.append({
-                        "id": item["trackId"],
-                        "title": item["trackName"],
-                        "artist": item["artistName"],
-                        "album": item.get("collectionName", "Single"),
-                        "cover": cover,
-                        "url": preview,
-                        "query": preview,
-                        "duration_ms": item.get("trackTimeMillis", 0)
-                    })
-                elif type == "album":
-                    results.append({
-                        "id": item["collectionId"],
-                        "title": item["collectionName"],
-                        "artist": item["artistName"],
-                        "cover": cover,
-                        "trackCount": item.get("trackCount", 0)
-                    })
-                elif type == "artist":
-                    results.append({
-                        "id": item["artistId"],
-                        "title": item["artistName"],
-                        "artist": "Artist",
-                        "cover": "https://ui-avatars.com/api/?name=" + item["artistName"].replace(" ", "+") + "&background=random&color=fff&size=300"
-                    })
-
-            return {"results": results}
-
+        lyrics = service.get_lyrics(lyrics_id)
+        return {"lyrics": lyrics}
     except Exception as e:
-        print(f"Search Error: {e}")
+        print(f"Lyrics error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/api/album_tracks")
-async def get_album_tracks(collection_id: int):
-    url = f"https://itunes.apple.com/lookup?id={collection_id}&entity=song&country=US"
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            response = await client.get(url)
-            data = response.json()
-
-            tracks = []
-            for item in data.get("results", [])[1:]:
-                preview = item.get("previewUrl")
-                if not preview:
-                    continue
-                tracks.append({
-                    "id": item["trackId"],
-                    "title": item["trackName"],
-                    "artist": item["artistName"],
-                    "album": item.get("collectionName", "Album"),
-                    "cover": item["artworkUrl100"].replace("100x100bb", "600x600bb"),
-                    "url": preview,
-                    "trackNumber": item.get("trackNumber", 0)
-                })
-            return {"tracks": tracks}
-    except Exception as e:
-        print(f"Album Tracks Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
 
 @app.get("/api/stream")
 async def stream_audio(url: str, request: Request):
     try:
-        print(f"Streaming: {url}")
         range_header = request.headers.get("range", "bytes=0-")
-
-        client = httpx.AsyncClient(timeout=20.0)
+        client = httpx.AsyncClient(timeout=30.0)
         req = client.build_request("GET", url, headers={"Range": range_header})
         resp = await client.send(req, stream=True)
 
-        content_type = resp.headers.get("content-type", "audio/mp4")
         headers = {
             "Accept-Ranges": "bytes",
-            "Content-Type": content_type,
+            "Content-Type": "audio/mpeg",
             "Access-Control-Allow-Origin": "*"
         }
         if "content-range" in resp.headers:
@@ -130,16 +97,13 @@ async def stream_audio(url: str, request: Request):
                 await client.aclose()
 
         return StreamingResponse(stream_generator(), status_code=resp.status_code, headers=headers)
-
     except Exception as e:
-        print(f"Stream Error: {e}")
+        print(f"Stream error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
 
 @app.get("/ping")
 def ping():
     return {"status": "alive"}
-
 
 if __name__ == "__main__":
     import uvicorn
