@@ -17,8 +17,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# PUT YOUR TELEGRAM BOT TOKEN HERE OR SET ENV BOT_TOKEN
-BOT_TOKEN = os.getenv("BOT_TOKEN", "PUT_BOT_TOKEN_HERE")
+# Telegram bot token from BotFather (or env variable BOT_TOKEN overrides it)
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9115670177:AAGHG9IrgvtXWWtT9p1tIhvqeK88SBypmQQ")
 
 YANDEX_TOKEN = os.getenv("YANDEX_TOKEN", "")
 
@@ -258,7 +258,7 @@ def status():
         "engine": "yandex-full",
         "yandex_ready": client is not None,
         "yandex_token_set": bool(YANDEX_TOKEN),
-        "bot_token_set": bool(BOT_TOKEN and BOT_TOKEN != "PUT_BOT_TOKEN_HERE"),
+        "bot_token_set": bool(BOT_TOKEN),
     }
 
 
@@ -337,8 +337,9 @@ async def mix_songs(artists: str = ""):
 
 @app.post("/api/send_to_tg")
 async def send_to_tg(payload: dict):
-    if not BOT_TOKEN or BOT_TOKEN == "PUT_BOT_TOKEN_HERE":
+    if not BOT_TOKEN:
         raise HTTPException(status_code=500, detail="BOT_TOKEN not configured")
+
     track_id = payload.get("track_id")
     title = payload.get("title", "Track")
     artist = payload.get("artist", "Artist")
@@ -379,4 +380,4 @@ def ping():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)ost="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000)
