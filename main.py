@@ -47,6 +47,12 @@ else:
 stream_cache = {}
 rooms: Dict[str, dict] = {}
 
+MIX_BLACKLIST = [
+    "music boy", "шадэ", "shade", "мьюзик бой", "musicboy",
+    "meme", "прикол", "phonk", "drift", "nightcore",
+    "speed up", "slowed", "bass boosted"
+]
+
 
 def cover_url(uri):
     if not uri:
@@ -110,48 +116,57 @@ def do_search(query, limit=50):
     q = (query or "").strip()
     if not q:
         return []
-
+    words = [w.lower() for w in q.split() if w]
     out = []
     seen = set()
-    ql = q.lower()
-    words = [w for w in ql.split() if w]
 
-    def add(d):
+    def add(d, strict=False):
         tid = d.get("id")
-        if tid and tid not in seen:
-            seen.add(tid)
-            out.append(d)
+        if not tid or tid in seen:
+            return
+        if strict and len(words) > 1:
+            full = (d.get("title", "") + " " + d.get("artist", "")).lower()
+            if not all(w in full for w in words):
+                return
+        seen.add(tid)
+        out.append(d)
 
     # 1. Прямой поиск
     try:
         res = client.search(q, type_="track")
         tracks = getattr(getattr(res, "tracks", None), "results", None) or []
         for t in tracks:
-            add(track_to_dict(t))
+            add(track_to_dict(t), strict=len(words) > 1)
     except Exception as e:
         print("direct search err:", e)
 
-    # 2. Поиск по точному названию (последнее слово)
-    if len(words) >= 2 and len(out) < 40:
+    if len(out) == 0 and len(words) > 1:
+        try:
+            res = client.search(q, type_="track")
+            tracks = getattr(getattr(res, "tracks", None), "results", None) or []
+            for t in tracks[:20]:
+                add(track_to_dict(t), strict=False)
+        except Exception:
+            pass
+
+    # 2. Поиск по последнему слову (названию)
+    if len(words) >= 2 and len(out) < 30:
         try:
             res = client.search(words[-1], type_="track")
             tracks = getattr(getattr(res, "tracks", None), "results", None) or []
             for t in tracks:
-                d = track_to_dict(t)
-                full = (d["title"] + " " + d["artist"]).lower()
-                if all(w in full for w in words):
-                    add(d)
-        except Exception as e:
-            print("last word search err:", e)
+                add(track_to_dict(t), strict=True)
+        except Exception:
+            pass
 
-    # 3. Поиск артиста + его треки
-    if len(words) >= 2 and len(out) < 40:
+    # 3. Поиск артиста + треки
+    if len(words) >= 2 and len(out) < 30:
         artist_q = " ".join(words[:-1])
         title_q = words[-1]
         try:
             res_a = client.search(artist_q, type_="artist")
             artists = getattr(getattr(res_a, "artists", None), "results", None) or []
-            for a in artists[:3]:
+            for a in artists[:5]:
                 aid = getattr(a, "id", None)
                 if not aid:
                     continue
@@ -159,16 +174,16 @@ def do_search(query, limit=50):
                 tracks = getattr(at, "tracks", None) or []
                 for t in tracks:
                     d = track_to_dict(t)
-                    if title_q in d["title"].lower() or all(w in (d["title"]+" "+d["artist"]).lower() for w in words):
+                    if title_q in d["title"].lower() or all(w in (d["title"] + " " + d["artist"]).lower() for w in words):
                         add(d)
-        except Exception as e:
-            print("artist tracks err:", e)
+        except Exception:
+            pass
 
-    # 4. Поиск всех комбинаций слов
-    if len(words) >= 2 and len(out) < 40:
+    # 4. Комбинации слов
+    if len(words) >= 2 and len(out) < 30:
         seen_comb = set()
         for i in range(len(words)):
-            for j in range(i+1, min(len(words)+1, i+4)):
+            for j in range(i + 1, min(len(words) + 1, i + 4)):
                 comb = " ".join(words[i:j])
                 if len(comb) < 3 or comb in seen_comb:
                     continue
@@ -177,14 +192,11 @@ def do_search(query, limit=50):
                     res = client.search(comb, type_="track")
                     tracks = getattr(getattr(res, "tracks", None), "results", None) or []
                     for t in tracks:
-                        d = track_to_dict(t)
-                        full = (d["title"] + " " + d["artist"]).lower()
-                        if all(w in full for w in words):
-                            add(d)
+                        add(track_to_dict(t), strict=True)
                 except Exception:
                     pass
 
-    # 5. Поиск через all (иногда лучше ранжирование)
+    # 5. All
     if len(out) < 10:
         try:
             res = client.search(q, type_="all")
@@ -332,9 +344,15 @@ def do_mix(seeds_csv, artists_csv):
     seen_ids = set(seen_seeds)
     artist_counts = {}
 
+    def is_blacklisted(d):
+        full = (d.get("title", "") + " " + d.get("artist", "")).lower()
+        return any(b in full for b in MIX_BLACKLIST)
+
     def add_track(d):
         tid = d.get("id")
         if not tid or tid in seen_ids:
+            return False
+        if is_blacklisted(d):
             return False
         artist = (d.get("artist") or "").lower()
         if artist_counts.get(artist, 0) >= 2:
@@ -344,33 +362,19 @@ def do_mix(seeds_csv, artists_csv):
         out.append(d)
         return True
 
-    # 1. Similar tracks by seeds (главный источник)
-    for sid in seeds[:8]:
+    # 1. Similar tracks by seeds
+    for sid in seeds[:10]:
         try:
             similar = client.tracks_similar(sid)
             tracks = getattr(similar, "tracks", similar) or []
             if isinstance(tracks, list):
-                for t in tracks[:12]:
+                for t in tracks[:15]:
                     if hasattr(t, "id"):
                         add_track(track_to_dict(t))
         except Exception as e:
             print("tracks_similar error:", e)
 
-    # 2. Rotor wave
-    if len(out) < 15:
-        try:
-            res = client.rotor_station_tracks("user:onyourwave")
-            items = getattr(res, "sequence", res) or []
-            for it in items:
-                t = getattr(it, "track", it)
-                if t and getattr(t, "id", None):
-                    add_track(track_to_dict(t))
-                if len(out) >= 25:
-                    break
-        except Exception as e:
-            print("Rotor wave error:", e)
-
-    # 3. Артисты из истории/любимого
+    # 2. Артисты из истории/любимого
     if len(out) < 15:
         artist_list = [a.strip() for a in (artists_csv or "").split(",") if a.strip()]
         for artist in artist_list[:6]:
@@ -440,14 +444,17 @@ async def tg_send_start(chat_id):
 
 
 async def tg_answer_inline(inline_query_id, query):
+    print("Inline query:", query)
     results = []
     if client:
         try:
-            tracks = await run_in_threadpool(do_search, query, 10)
-            for t in tracks[:8]:
+            tracks = await run_in_threadpool(do_search, query, 15)
+            print("Inline found:", len(tracks))
+            for t in tracks[:10]:
                 try:
                     direct = await run_in_threadpool(do_get_direct_url, t["id"])
-                except Exception:
+                except Exception as e:
+                    print("inline direct err:", e)
                     direct = None
                 tid = str(t["id"])
                 if direct and direct.startswith("http"):
@@ -484,14 +491,16 @@ async def tg_answer_inline(inline_query_id, query):
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as hc:
-            await hc.post(
+            r = await hc.post(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/answerInlineQuery",
                 json={
                     "inline_query_id": inline_query_id,
                     "results": results,
-                    "cache_time": 5,
+                    "cache_time": 0,
+                    "is_personal": True,
                 },
             )
+            print("answerInlineQuery:", r.status_code, r.text[:200])
     except Exception as e:
         print("answerInlineQuery error:", e)
 
