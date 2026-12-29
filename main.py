@@ -45,6 +45,7 @@ else:
     print("WARNING: YANDEX_TOKEN not found. Run yandex_login.py first.")
 
 stream_cache = {}
+search_cache = {}
 rooms: Dict[str, dict] = {}
 
 MIX_BLACKLIST = [
@@ -110,62 +111,100 @@ def album_to_dict(album):
     }
 
 
+def _search_track_results(q, page=0):
+    try:
+        res = client.search(q, type_="track", page=page, nocorrect=True)
+    except TypeError:
+        try:
+            res = client.search(q, type_="track", page=page)
+        except TypeError:
+            res = client.search(q, type_="track")
+    tracks_obj = getattr(res, "tracks", None)
+    return getattr(tracks_obj, "results", None) or []
+
+
 def do_search(query, limit=50):
     if not client:
         return []
-    q = (query or "").strip()
-    if not q:
+    q0 = (query or "").strip()
+    if not q0:
         return []
-    words = [w.lower() for w in q.split() if w]
+
+    key = q0.lower()
+    now = time.time()
+    if key in search_cache and now - search_cache[key][0] < 300:
+        return search_cache[key][1][:limit]
+
     out = []
     seen = set()
 
-    def add(d, strict=False):
+    def add(d):
         tid = d.get("id")
-        if not tid or tid in seen:
-            return
-        if strict and len(words) > 1:
-            full = (d.get("title", "") + " " + d.get("artist", "")).lower()
-            if not all(w in full for w in words):
-                return
-        seen.add(tid)
-        out.append(d)
+        if tid and tid not in seen:
+            seen.add(tid)
+            out.append(d)
 
-    # 1. Прямой поиск
-    try:
-        res = client.search(q, type_="track")
-        tracks = getattr(getattr(res, "tracks", None), "results", None) or []
-        for t in tracks:
-            add(track_to_dict(t), strict=len(words) > 1)
-    except Exception as e:
-        print("direct search err:", e)
+    variants = []
 
-    if len(out) == 0 and len(words) > 1:
-        try:
-            res = client.search(q, type_="track")
-            tracks = getattr(getattr(res, "tracks", None), "results", None) or []
-            for t in tracks[:20]:
-                add(track_to_dict(t), strict=False)
-        except Exception:
-            pass
+    def add_variant(v):
+        v = (v or "").strip()
+        if v and v.lower() not in [x.lower() for x in variants]:
+            variants.append(v)
 
-    # 2. Поиск по последнему слову (названию)
-    if len(words) >= 2 and len(out) < 30:
-        try:
-            res = client.search(words[-1], type_="track")
-            tracks = getattr(getattr(res, "tracks", None), "results", None) or []
+    add_variant(q0)
+    add_variant(q0.replace("&", " и "))
+    add_variant(q0.replace("&", " "))
+    add_variant(q0.replace(" - ", " "))
+    add_variant(q0.replace("ё", "е").replace("Ё", "Е"))
+
+    words = [w.lower().strip(".,!?()[]") for w in q0.replace("&", " ").split()]
+    words = [w for w in words if w]
+
+    # 1. direct track search variants, pages
+    for v in variants:
+        for page in range(0, 3):
+            if len(out) >= limit:
+                break
+            tracks = _search_track_results(v, page)
+            if not tracks:
+                break
             for t in tracks:
-                add(track_to_dict(t), strict=True)
-        except Exception:
-            pass
+                add(track_to_dict(t))
 
-    # 3. Поиск артиста + треки
+    # 2. all search
+    if len(out) < 15:
+        for v in variants[:2]:
+            try:
+                res = client.search(v, type_="all")
+                tracks = getattr(getattr(res, "tracks", None), "results", None) or []
+                for t in tracks[:30]:
+                    add(track_to_dict(t))
+            except Exception as e:
+                print("all search err:", e)
+
+    # 3. search by title word
+    if len(words) >= 2 and len(out) < 30:
+        title_word = words[-1]
+        try:
+            for page in range(0, 2):
+                tracks = _search_track_results(title_word, page)
+                if not tracks:
+                    break
+                for t in tracks:
+                    d = track_to_dict(t)
+                    full = (d["title"] + " " + d["artist"]).lower()
+                    if all(w in full for w in words):
+                        add(d)
+        except Exception as e:
+            print("title search err:", e)
+
+    # 4. artist search + artist tracks
     if len(words) >= 2 and len(out) < 30:
         artist_q = " ".join(words[:-1])
         title_q = words[-1]
         try:
-            res_a = client.search(artist_q, type_="artist")
-            artists = getattr(getattr(res_a, "artists", None), "results", None) or []
+            res = client.search(artist_q, type_="artist")
+            artists = getattr(getattr(res, "artists", None), "results", None) or []
             for a in artists[:5]:
                 aid = getattr(a, "id", None)
                 if not aid:
@@ -174,39 +213,51 @@ def do_search(query, limit=50):
                 tracks = getattr(at, "tracks", None) or []
                 for t in tracks:
                     d = track_to_dict(t)
-                    if title_q in d["title"].lower() or all(w in (d["title"] + " " + d["artist"]).lower() for w in words):
+                    full = (d["title"] + " " + d["artist"]).lower()
+                    if title_q in d["title"].lower() or all(w in full for w in words):
                         add(d)
-        except Exception:
-            pass
+                    if len(out) >= limit:
+                        break
+        except Exception as e:
+            print("artist search err:", e)
 
-    # 4. Комбинации слов
-    if len(words) >= 2 and len(out) < 30:
-        seen_comb = set()
-        for i in range(len(words)):
-            for j in range(i + 1, min(len(words) + 1, i + 4)):
-                comb = " ".join(words[i:j])
-                if len(comb) < 3 or comb in seen_comb:
-                    continue
-                seen_comb.add(comb)
-                try:
-                    res = client.search(comb, type_="track")
-                    tracks = getattr(getattr(res, "tracks", None), "results", None) or []
-                    for t in tracks:
-                        add(track_to_dict(t), strict=True)
-                except Exception:
-                    pass
-
-    # 5. All
+    # 5. each word separately
     if len(out) < 10:
-        try:
-            res = client.search(q, type_="all")
-            tracks = getattr(getattr(res, "tracks", None), "results", None) or []
-            for t in tracks:
-                add(track_to_dict(t))
-        except Exception:
-            pass
+        for w in words:
+            if len(w) < 2:
+                continue
+            try:
+                tracks = _search_track_results(w, 0)
+                for t in tracks:
+                    d = track_to_dict(t)
+                    full = (d["title"] + " " + d["artist"]).lower()
+                    if all(x in full for x in words):
+                        add(d)
+            except Exception:
+                pass
+            if len(out) >= limit:
+                break
 
-    return out[:limit]
+    # 6. fallback search all without filters
+    if len(out) < 5:
+        for v in variants:
+            try:
+                res = client.search(v)
+                tracks = getattr(getattr(res, "tracks", None), "results", None) or []
+                for t in tracks[:20]:
+                    add(track_to_dict(t))
+            except Exception:
+                pass
+
+    if len(words) > 1:
+        def score(d):
+            full = (d["title"] + " " + d["artist"]).lower()
+            return sum(1 for w in words if w in full)
+        out.sort(key=score, reverse=True)
+
+    res_list = out[:limit]
+    search_cache[key] = (now, res_list)
+    return res_list
 
 
 def do_get_direct_url(track_id):
@@ -362,7 +413,6 @@ def do_mix(seeds_csv, artists_csv):
         out.append(d)
         return True
 
-    # 1. Similar tracks by seeds
     for sid in seeds[:10]:
         try:
             similar = client.tracks_similar(sid)
@@ -374,7 +424,6 @@ def do_mix(seeds_csv, artists_csv):
         except Exception as e:
             print("tracks_similar error:", e)
 
-    # 2. Артисты из истории/любимого
     if len(out) < 15:
         artist_list = [a.strip() for a in (artists_csv or "").split(",") if a.strip()]
         for artist in artist_list[:6]:
