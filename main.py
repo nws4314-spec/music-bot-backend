@@ -45,7 +45,6 @@ else:
     print("WARNING: YANDEX_TOKEN not found. Run yandex_login.py first.")
 
 stream_cache = {}
-search_cache = {}
 rooms: Dict[str, dict] = {}
 
 
@@ -105,111 +104,97 @@ def album_to_dict(album):
     }
 
 
-def _collect_tracks_from_search(q, max_pages=2):
-    out = []
-    seen = set()
-    for page in range(max_pages):
-        try:
-            res = client.search(q, type_="track", page=page)
-            tracks_obj = getattr(res, "tracks", None)
-            tracks = getattr(tracks_obj, "results", None) or []
-            if not tracks:
-                break
-            for t in tracks:
-                d = track_to_dict(t)
-                tid = d.get("id")
-                if tid and tid not in seen:
-                    seen.add(tid)
-                    out.append(d)
-        except Exception as e:
-            print("search page err", e)
-            break
-    return out
-
-
 def do_search(query, limit=50):
     if not client:
         return []
     q = (query or "").strip()
     if not q:
         return []
-    key = q.lower()
-    now = time.time()
-    cached = search_cache.get(key)
-    if cached and now - cached[0] < 300:
-        return cached[1][:limit]
 
     out = []
     seen = set()
+    ql = q.lower()
+    words = [w for w in ql.split() if w]
 
-    def add_list(lst):
-        for d in lst:
-            tid = d.get("id")
-            if tid and tid not in seen:
-                seen.add(tid)
-                out.append(d)
-                if len(out) >= limit:
-                    return
+    def add(d):
+        tid = d.get("id")
+        if tid and tid not in seen:
+            seen.add(tid)
+            out.append(d)
 
-    add_list(_collect_tracks_from_search(q, 2))
+    # 1. Прямой поиск
+    try:
+        res = client.search(q, type_="track")
+        tracks = getattr(getattr(res, "tracks", None), "results", None) or []
+        for t in tracks:
+            add(track_to_dict(t))
+    except Exception as e:
+        print("direct search err:", e)
 
-    if len(out) < 10 and " " in q:
-        words = q.split()
+    # 2. Поиск по точному названию (последнее слово)
+    if len(words) >= 2 and len(out) < 40:
+        try:
+            res = client.search(words[-1], type_="track")
+            tracks = getattr(getattr(res, "tracks", None), "results", None) or []
+            for t in tracks:
+                d = track_to_dict(t)
+                full = (d["title"] + " " + d["artist"]).lower()
+                if all(w in full for w in words):
+                    add(d)
+        except Exception as e:
+            print("last word search err:", e)
+
+    # 3. Поиск артиста + его треки
+    if len(words) >= 2 and len(out) < 40:
         artist_q = " ".join(words[:-1])
         title_q = words[-1]
         try:
-            res = client.search(artist_q, type_="artist")
-            artists_obj = getattr(res, "artists", None)
-            artists = getattr(artists_obj, "results", None) or []
-            for a in artists[:2]:
+            res_a = client.search(artist_q, type_="artist")
+            artists = getattr(getattr(res_a, "artists", None), "results", None) or []
+            for a in artists[:3]:
                 aid = getattr(a, "id", None)
                 if not aid:
                     continue
                 at = client.artists_tracks(aid)
-                tracks = getattr(at, "tracks", []) or []
-                filtered = []
-                title_lower = title_q.lower()
+                tracks = getattr(at, "tracks", None) or []
                 for t in tracks:
-                    td = track_to_dict(t)
-                    full = (td["title"] + " " + td["artist"]).lower()
-                    if title_lower in (td["title"] or "").lower() or all(w.lower() in full for w in words):
-                        filtered.append(td)
-                add_list(filtered)
-                if len(out) >= limit:
-                    break
+                    d = track_to_dict(t)
+                    if title_q in d["title"].lower() or all(w in (d["title"]+" "+d["artist"]).lower() for w in words):
+                        add(d)
         except Exception as e:
-            print("artist fallback err", e)
+            print("artist tracks err:", e)
 
-    if len(out) < 10 and " " in q:
-        words = q.split()
-        artist_q = " ".join(words[:-1]).lower()
-        title_q = words[-1]
-        try:
-            res = client.search(title_q, type_="track")
-            tracks_obj = getattr(res, "tracks", None)
-            tracks = getattr(tracks_obj, "results", None) or []
-            filtered = []
-            for t in tracks:
-                td = track_to_dict(t)
-                full = (td["title"] + " " + td["artist"]).lower()
-                if artist_q in (td["artist"] or "").lower() or all(w.lower() in full for w in words):
-                    filtered.append(td)
-            add_list(filtered)
-        except Exception as e:
-            print("title fallback err", e)
+    # 4. Поиск всех комбинаций слов
+    if len(words) >= 2 and len(out) < 40:
+        seen_comb = set()
+        for i in range(len(words)):
+            for j in range(i+1, min(len(words)+1, i+4)):
+                comb = " ".join(words[i:j])
+                if len(comb) < 3 or comb in seen_comb:
+                    continue
+                seen_comb.add(comb)
+                try:
+                    res = client.search(comb, type_="track")
+                    tracks = getattr(getattr(res, "tracks", None), "results", None) or []
+                    for t in tracks:
+                        d = track_to_dict(t)
+                        full = (d["title"] + " " + d["artist"]).lower()
+                        if all(w in full for w in words):
+                            add(d)
+                except Exception:
+                    pass
 
+    # 5. Поиск через all (иногда лучше ранжирование)
     if len(out) < 10:
         try:
             res = client.search(q, type_="all")
-            tracks_obj = getattr(res, "tracks", None)
-            tracks = getattr(tracks_obj, "results", None) or []
-            add_list([track_to_dict(t) for t in tracks])
-        except Exception as e:
-            print("all fallback err", e)
+            tracks = getattr(getattr(res, "tracks", None), "results", None) or []
+            for t in tracks:
+                add(track_to_dict(t))
+        except Exception:
+            pass
 
-    res_list = out[:limit]
-    search_cache[key] = (now, res_list)
-    return res_list
+    return out[:limit]
 
 
 def do_get_direct_url(track_id):
@@ -359,18 +344,20 @@ def do_mix(seeds_csv, artists_csv):
         out.append(d)
         return True
 
-    for sid in seeds[:6]:
+    # 1. Similar tracks by seeds (главный источник)
+    for sid in seeds[:8]:
         try:
             similar = client.tracks_similar(sid)
             tracks = getattr(similar, "tracks", similar) or []
             if isinstance(tracks, list):
-                for t in tracks[:10]:
+                for t in tracks[:12]:
                     if hasattr(t, "id"):
                         add_track(track_to_dict(t))
         except Exception as e:
             print("tracks_similar error:", e)
 
-    if len(out) < 10:
+    # 2. Rotor wave
+    if len(out) < 15:
         try:
             res = client.rotor_station_tracks("user:onyourwave")
             items = getattr(res, "sequence", res) or []
@@ -383,12 +370,17 @@ def do_mix(seeds_csv, artists_csv):
         except Exception as e:
             print("Rotor wave error:", e)
 
-    if len(out) < 10:
+    # 3. Артисты из истории/любимого
+    if len(out) < 15:
         artist_list = [a.strip() for a in (artists_csv or "").split(",") if a.strip()]
         for artist in artist_list[:6]:
-            tracks = do_search(artist, 8)
+            tracks = do_search(artist, 10)
             for t in tracks:
                 add_track(t)
+                if len(out) >= 25:
+                    break
+            if len(out) >= 25:
+                break
 
     return out[:30]
 
@@ -560,7 +552,9 @@ async def create_room(payload: dict):
         },
         "clients": set(),
     }
-    bot = BOT_USERNAME or "MusicGramBot"
+    bot = BOT_USERNAME or ""
+    if not bot:
+        raise HTTPException(status_code=500, detail="BOT_USERNAME not initialized")
     link = f"https://t.me/{bot}?startapp=room_{room_id}"
     return {"room_id": room_id, "link": link}
 
@@ -733,10 +727,11 @@ async def send_to_tg(payload: dict):
         raise HTTPException(status_code=400, detail="track_id and chat_id required")
     try:
         direct_url = await run_in_threadpool(do_get_direct_url, int(track_id))
-        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as hc:
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as hc:
             audio_resp = await hc.get(direct_url, headers={"User-Agent": "Mozilla/5.0"})
             audio_resp.raise_for_status()
             audio_bytes = audio_resp.content
+            print(f"Sending audio to {chat_id}, size={len(audio_bytes)} bytes")
 
             files = {"audio": (f"{artist} - {title}.mp3", audio_bytes, "audio/mpeg")}
             if cover and cover.startswith("http"):
@@ -759,6 +754,7 @@ async def send_to_tg(payload: dict):
                 files=files,
             )
             tg_data = tg_resp.json()
+            print("sendAudio response:", tg_data)
             if not tg_data.get("ok"):
                 raise HTTPException(status_code=500, detail=str(tg_data))
             return {"status": "sent"}
