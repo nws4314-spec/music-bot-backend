@@ -1,5 +1,6 @@
 import os
 import time
+import json
 import uuid
 import asyncio
 import httpx
@@ -23,6 +24,7 @@ app.add_middleware(
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9115670177:AAGHG9IrgvtXWWtT9p1tIhvqeK88SBypmQQ")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://nws4314-spec.github.io/MusicGram/")
+PUBLIC_BACKEND = os.getenv("PUBLIC_BACKEND", "https://uniquely-venerated-hermit.cloudpub.ru")
 
 YANDEX_TOKEN = os.getenv("YANDEX_TOKEN", "")
 token_file = "yandex_token.txt"
@@ -51,7 +53,8 @@ rooms: Dict[str, dict] = {}
 MIX_BLACKLIST = [
     "music boy", "шадэ", "shade", "мьюзик бой", "musicboy",
     "meme", "прикол", "phonk", "drift", "nightcore",
-    "speed up", "slowed", "bass boosted"
+    "speed up", "slowed", "bass boosted",
+    "лампочки", "экспонат", "письмо домой",
 ]
 
 
@@ -68,6 +71,8 @@ def cover_url(uri):
 
 
 def track_to_dict(track):
+    if not track:
+        return None
     artists = getattr(track, "artists", []) or []
     artist_names = ", ".join([a.name for a in artists if getattr(a, "name", None)]) or "Unknown Artist"
 
@@ -85,749 +90,682 @@ def track_to_dict(track):
     album_title = albums[0].title if albums and getattr(albums[0], "title", None) else "Yandex Music"
     album_id = albums[0].id if albums and getattr(albums[0], "id", None) else None
     cover = getattr(track, "cover_uri", None)
-    if not cover and albums:
-        cover = getattr(albums[0], "cover_uri", None)
 
     return {
-        "id": getattr(track, "id", None),
-        "title": getattr(track, "title", "Unknown") or "Unknown",
+        "id": str(getattr(track, "id", "")),
+        "title": getattr(track, "title", "") or "Unknown",
         "artist": artist_names,
         "artist_id": main_artist_id,
         "album": album_title,
         "album_id": album_id,
         "cover": cover_url(cover),
         "duration_ms": getattr(track, "duration_ms", 0) or 0,
-        "lyrics_available": bool(getattr(track, "lyrics_available", False)),
     }
 
 
-def album_to_dict(album):
-    return {
-        "id": getattr(album, "id", None),
-        "title": getattr(album, "title", "Unknown") or "Unknown",
-        "year": getattr(album, "year", None),
-        "cover": cover_url(getattr(album, "cover_uri", None)),
-        "track_count": getattr(album, "track_count", 0) or 0,
-    }
+# ---------- YANDEX SEARCH / STREAM ----------
 
-
-def _search_track_results(q, page=0):
+def _fetch_track(track_id):
+    ids_to_try = []
     try:
-        res = client.search(q, type_="track", page=page, nocorrect=True)
-    except TypeError:
+        ids_to_try.append(int(track_id))
+    except Exception:
+        pass
+    ids_to_try.append(str(track_id))
+    for tid in ids_to_try:
         try:
-            res = client.search(q, type_="track", page=page)
-        except TypeError:
-            res = client.search(q, type_="track")
-    tracks_obj = getattr(res, "tracks", None)
-    return getattr(tracks_obj, "results", None) or []
+            tracks = client.tracks([tid])
+            if tracks:
+                return tracks[0]
+        except Exception:
+            continue
+    return None
 
 
-def do_search(query, limit=50):
-    if not client:
-        return []
-    q0 = (query or "").strip()
-    if not q0:
-        return []
-
-    key = q0.lower()
-    now = time.time()
-    if key in search_cache and now - search_cache[key][0] < 300:
-        return search_cache[key][1][:limit]
-
-    out = []
-    seen = set()
-
-    def add(d):
-        tid = d.get("id")
-        if tid and tid not in seen:
-            seen.add(tid)
-            out.append(d)
-
-    variants = []
-
-    def add_variant(v):
-        v = (v or "").strip()
-        if v and v.lower() not in [x.lower() for x in variants]:
-            variants.append(v)
-
-    add_variant(q0)
-    add_variant(q0.replace("&", " и "))
-    add_variant(q0.replace("&", " "))
-    add_variant(q0.replace(" - ", " "))
-    add_variant(q0.replace("ё", "е").replace("Ё", "Е"))
-
-    words = [w.lower().strip(".,!?()[]") for w in q0.replace("&", " ").split()]
-    words = [w for w in words if w]
-
-    # 1. direct track search variants, pages
-    for v in variants:
-        for page in range(0, 3):
-            if len(out) >= limit:
-                break
-            tracks = _search_track_results(v, page)
-            if not tracks:
-                break
-            for t in tracks:
-                add(track_to_dict(t))
-
-    # 2. all search
-    if len(out) < 15:
-        for v in variants[:2]:
-            try:
-                res = client.search(v, type_="all")
-                tracks = getattr(getattr(res, "tracks", None), "results", None) or []
-                for t in tracks[:30]:
-                    add(track_to_dict(t))
-            except Exception as e:
-                print("all search err:", e)
-
-    # 3. search by title word
-    if len(words) >= 2 and len(out) < 30:
-        title_word = words[-1]
-        try:
-            for page in range(0, 2):
-                tracks = _search_track_results(title_word, page)
-                if not tracks:
-                    break
-                for t in tracks:
-                    d = track_to_dict(t)
-                    full = (d["title"] + " " + d["artist"]).lower()
-                    if all(w in full for w in words):
-                        add(d)
-        except Exception as e:
-            print("title search err:", e)
-
-    # 4. artist search + artist tracks
-    if len(words) >= 2 and len(out) < 30:
-        artist_q = " ".join(words[:-1])
-        title_q = words[-1]
-        try:
-            res = client.search(artist_q, type_="artist")
-            artists = getattr(getattr(res, "artists", None), "results", None) or []
-            for a in artists[:5]:
-                aid = getattr(a, "id", None)
-                if not aid:
-                    continue
-                at = client.artists_tracks(aid)
-                tracks = getattr(at, "tracks", None) or []
-                for t in tracks:
-                    d = track_to_dict(t)
-                    full = (d["title"] + " " + d["artist"]).lower()
-                    if title_q in d["title"].lower() or all(w in full for w in words):
-                        add(d)
-                    if len(out) >= limit:
-                        break
-        except Exception as e:
-            print("artist search err:", e)
-
-    # 5. each word separately
-    if len(out) < 10:
-        for w in words:
-            if len(w) < 2:
-                continue
-            try:
-                tracks = _search_track_results(w, 0)
-                for t in tracks:
-                    d = track_to_dict(t)
-                    full = (d["title"] + " " + d["artist"]).lower()
-                    if all(x in full for x in words):
-                        add(d)
-            except Exception:
-                pass
-            if len(out) >= limit:
-                break
-
-    # 6. fallback search all without filters
-    if len(out) < 5:
-        for v in variants:
-            try:
-                res = client.search(v)
-                tracks = getattr(getattr(res, "tracks", None), "results", None) or []
-                for t in tracks[:20]:
-                    add(track_to_dict(t))
-            except Exception:
-                pass
-
-    if len(words) > 1:
-        def score(d):
-            full = (d["title"] + " " + d["artist"]).lower()
-            return sum(1 for w in words if w in full)
-        out.sort(key=score, reverse=True)
-
-    res_list = out[:limit]
-    search_cache[key] = (now, res_list)
-    return res_list
-
-
-def do_get_direct_url(track_id):
-    now = time.time()
+def get_direct_link(track_id):
     cached = stream_cache.get(track_id)
-    if cached and cached[1] > now:
-        return cached[0]
-    if not client:
-        raise Exception("Yandex client not initialized")
-
-    best = None
+    if cached and time.time() - cached["t"] < 3600:
+        return cached["url"]
+    t = _fetch_track(track_id)
+    if not t:
+        return None
+    link = None
     try:
-        infos = client.tracks_download_info(track_id, get_direct_links=True)
+        try:
+            infos = t.get_download_info(get_direct_links=True)
+        except Exception:
+            infos = t.get_download_info()
         for info in infos or []:
             link = getattr(info, "direct_link", None)
-            if not link and hasattr(info, "get_direct_link"):
+            if not link:
                 try:
                     link = info.get_direct_link()
                 except Exception:
                     link = None
-            if not link:
-                continue
-            codec = (getattr(info, "codec", "") or "").lower()
-            bitrate = getattr(info, "bitrate_in_kbps", 0) or 0
-            score = bitrate + (100 if codec == "mp3" else 0)
-            if best is None or score > best[0]:
-                best = (score, link)
+            if link:
+                break
     except Exception as e:
-        print("tracks_download_info error:", e)
-
-    if best is None:
+        print("direct link err", track_id, e)
+    if not link:
         try:
-            file_info = client.tracks_file_info(track_id)
-            items = file_info if isinstance(file_info, (list, tuple)) else [file_info]
-            for it in items:
-                url = getattr(it, "url", None)
-                if url:
-                    best = (0, url)
-                    break
+            link = t.get_direct_link()
         except Exception as e:
-            print("tracks_file_info fallback error:", e)
-
-    if best is None:
-        raise Exception("No direct download link found")
-    url = best[1]
-    stream_cache[track_id] = (url, now + 3600)
-    return url
+            print("direct link fallback err", track_id, e)
+    if link:
+        stream_cache[track_id] = {"url": link, "t": time.time()}
+    return link
 
 
-def do_get_lyrics(track_id):
-    if not client:
-        return ""
+def do_search(query: str):
+    query = (query or "").strip()
+    if not query:
+        return []
+    words = [w for w in query.split() if w]
+    if not words:
+        return []
+
+    results = []
+    seen = set()
+
+    def add_tracks(tracks):
+        for t in tracks or []:
+            tid = str(getattr(t, "id", ""))
+            if tid and tid not in seen:
+                seen.add(tid)
+                results.append(t)
+
+    # 1) exact match
     try:
-        lyrics = client.tracks_lyrics(track_id)
-        if not lyrics:
-            return ""
-        if hasattr(lyrics, "fetch_text"):
-            return lyrics.fetch_text() or ""
-        return getattr(lyrics, "text", "") or ""
+        r = client.search(query, type_="track")
+        if r and r.tracks and r.tracks.results:
+            add_tracks(r.tracks.results)
     except Exception as e:
-        print("Lyrics error:", e)
-        return ""
+        print("search step1 err", query, e)
 
-
-def do_artist(artist_id):
-    if not client:
-        return None
-    try:
-        name = "Artist"
-        cover = ""
+    # 2) last word
+    if len(words) > 1 and len(results) < 10:
         try:
-            artists = client.artists([artist_id])
-            if artists:
-                a = artists[0]
-                name = getattr(a, "name", name)
-                cover = cover_url(getattr(a, "cover", None) or getattr(a, "og_image", None))
-        except Exception:
-            pass
-        popular_tracks = []
-        albums = []
-        try:
-            at = client.artists_tracks(artist_id)
-            tracks = getattr(at, "tracks", []) or []
-            albums_raw = getattr(at, "albums", []) or []
-            for t in tracks[:40]:
-                popular_tracks.append(track_to_dict(t))
-            for al in albums_raw[:20]:
-                albums.append(album_to_dict(al))
+            r = client.search(words[-1], type_="track")
+            if r and r.tracks and r.tracks.results:
+                add_tracks(r.tracks.results[:15])
         except Exception as e:
-            print("artists_tracks error:", e)
-        return {"id": artist_id, "name": name, "cover": cover, "tracks": popular_tracks, "albums": albums}
-    except Exception as e:
-        print("Artist error:", e)
-        return None
+            print("search step2 err", e)
 
+    # 3) artist + tracks
+    if len(results) < 10:
+        try:
+            r = client.search(words[0], type_="artist")
+            if r and r.artists and r.artists.results:
+                aid = r.artists.results[0].id
+                try:
+                    at = client.artists_tracks(aid)
+                    if at and at.tracks:
+                        add_tracks(at.tracks[:20])
+                except Exception as e:
+                    print("artist tracks err", e)
+        except Exception as e:
+            print("direct search err", e)
 
-def do_album(album_id):
-    if not client:
-        return None
-    try:
-        album = client.albums_with_tracks(album_id)
-        if not album:
-            return None
-        tracks = []
-        volumes = getattr(album, "volumes", []) or []
-        for vol in volumes:
-            for t in vol:
-                tracks.append(track_to_dict(t))
-        return {
-            "id": getattr(album, "id", None),
-            "title": getattr(album, "title", "Album") or "Album",
-            "cover": cover_url(getattr(album, "cover_uri", None)),
-            "tracks": tracks,
-        }
-    except Exception as e:
-        print("Album error:", e)
-        return None
+    # 4) word combinations
+    if len(results) < 10 and len(words) > 1:
+        for i in range(len(words)):
+            for j in range(i + 2, len(words) + 1):
+                comb = " ".join(words[i:j])
+                if comb == query:
+                    continue
+                try:
+                    r = client.search(comb, type_="track")
+                    if r and r.tracks and r.tracks.results:
+                        add_tracks(r.tracks.results[:10])
+                except Exception as e:
+                    print("comb search err", comb, e)
+
+    return results[:40]
 
 
 def do_mix(seeds_csv, artists_csv):
-    if not client:
+    seeds = [s.strip() for s in (seeds_csv or "").split(",") if s.strip()]
+    user_artists_raw = [a.strip() for a in (artists_csv or "").split(",") if a.strip()]
+    user_artists = {a.lower() for a in user_artists_raw}
+
+    if not seeds and not user_artists:
         return []
 
-    seeds = []
-    seen_seeds = set()
-    for s in (seeds_csv or "").split(","):
-        s = s.strip()
-        if s.isdigit():
-            sid = int(s)
-            if sid not in seen_seeds:
-                seen_seeds.add(sid)
-                seeds.append(sid)
+    hits = {}
+    similar_fn = getattr(client, "tracks_similar", None)
+    if similar_fn:
+        for sid in seeds[:10]:
+            similar = None
+            try:
+                similar = similar_fn(sid, limit=30)
+            except Exception as e:
+                print("mix similar err", sid, e)
+                continue
+            for t in similar or []:
+                tid = str(getattr(t, "id", ""))
+                if not tid:
+                    continue
+                t_artists = getattr(t, "artists", []) or []
+                artist_lower = (t_artists[0].name.lower()
+                                if t_artists and getattr(t_artists[0], "name", None) else "")
+                title_lower = (getattr(t, "title", "") or "").lower()
+                full = artist_lower + " " + title_lower
+                if any(b in full for b in MIX_BLACKLIST):
+                    continue
+                if tid not in hits:
+                    hits[tid] = {"track": t, "count": 0, "artist_lower": artist_lower}
+                hits[tid]["count"] += 1
 
-    out = []
-    seen_ids = set(seen_seeds)
-    artist_counts = {}
+    candidates = []
+    for tid, h in hits.items():
+        is_known_artist = h["artist_lower"] in user_artists
+        is_consensus = h["count"] >= 2
+        if is_known_artist or is_consensus:
+            candidates.append(h["track"])
 
-    def is_blacklisted(d):
-        full = (d.get("title", "") + " " + d.get("artist", "")).lower()
-        return any(b in full for b in MIX_BLACKLIST)
+    if not candidates:
+        for a in user_artists_raw[:5]:
+            try:
+                res = client.search(a, type_="track")
+                tracks = getattr(res, "tracks", None)
+                results = getattr(tracks, "results", None) or []
+                for t in results[:10]:
+                    t_artists = getattr(t, "artists", []) or []
+                    artist_lower = (t_artists[0].name.lower()
+                                    if t_artists and getattr(t_artists[0], "name", None) else "")
+                    title_lower = (getattr(t, "title", "") or "").lower()
+                    full = artist_lower + " " + title_lower
+                    if any(b in full for b in MIX_BLACKLIST):
+                        continue
+                    if artist_lower in user_artists:
+                        candidates.append(t)
+            except Exception as e:
+                print("mix artist fallback err", a, e)
 
-    def add_track(d):
-        tid = d.get("id")
-        if not tid or tid in seen_ids:
-            return False
-        if is_blacklisted(d):
-            return False
-        artist = (d.get("artist") or "").lower()
-        if artist_counts.get(artist, 0) >= 2:
-            return False
-        seen_ids.add(tid)
-        artist_counts[artist] = artist_counts.get(artist, 0) + 1
-        out.append(d)
-        return True
-
-    for sid in seeds[:10]:
-        try:
-            similar = client.tracks_similar(sid)
-            tracks = getattr(similar, "tracks", similar) or []
-            if isinstance(tracks, list):
-                for t in tracks[:15]:
-                    if hasattr(t, "id"):
-                        add_track(track_to_dict(t))
-        except Exception as e:
-            print("tracks_similar error:", e)
-
-    if len(out) < 15:
-        artist_list = [a.strip() for a in (artists_csv or "").split(",") if a.strip()]
-        for artist in artist_list[:6]:
-            tracks = do_search(artist, 10)
-            for t in tracks:
-                add_track(t)
-                if len(out) >= 25:
-                    break
-            if len(out) >= 25:
-                break
+    out, seen_tid, per_artist = [], set(), {}
+    for t in candidates:
+        tid = str(getattr(t, "id", ""))
+        if not tid or tid in seen_tid:
+            continue
+        t_artists = getattr(t, "artists", []) or []
+        artist_lower = (t_artists[0].name.lower()
+                        if t_artists and getattr(t_artists[0], "name", None) else "")
+        if per_artist.get(artist_lower, 0) >= 2:
+            continue
+        per_artist[artist_lower] = per_artist.get(artist_lower, 0) + 1
+        seen_tid.add(tid)
+        out.append(t)
 
     return out[:30]
 
+
+def get_lyrics(track_id):
+    t = _fetch_track(track_id)
+    if not t:
+        return None
+    try:
+        lyrics = t.get_lyrics()
+        if lyrics:
+            try:
+                text = lyrics.fetch_text()
+                if text:
+                    return text
+            except Exception:
+                pass
+            txt = getattr(lyrics, "text", None)
+            if txt:
+                return txt
+    except Exception as e:
+        print("lyrics err", track_id, e)
+    return None
+
+
+def get_artist(artist_id):
+    try:
+        artists = client.artists([artist_id])
+        if not artists:
+            return None
+        a = artists[0]
+    except Exception as e:
+        print("artist err", artist_id, e)
+        return None
+
+    albums = []
+    try:
+        albums_data = client.artists_albums(artist_id)
+        if albums_data and getattr(albums_data, "albums", None):
+            for al in albums_data.albums[:12]:
+                albums.append({
+                    "id": al.id,
+                    "title": getattr(al, "title", "") or "",
+                    "year": getattr(al, "year", None),
+                    "cover": cover_url(getattr(al, "cover_uri", None)),
+                })
+    except Exception as e:
+        print("artist albums err", artist_id, e)
+
+    tracks = []
+    try:
+        at = client.artists_tracks(artist_id)
+        if at and getattr(at, "tracks", None):
+            for t in at.tracks[:20]:
+                d = track_to_dict(t)
+                if d:
+                    tracks.append(d)
+    except Exception as e:
+        print("artist tracks err", artist_id, e)
+
+    return {"name": getattr(a, "name", "") or "Artist", "albums": albums, "tracks": tracks}
+
+
+def get_album(album_id):
+    try:
+        albums = client.albums([album_id])
+        if not albums:
+            return None
+        al = albums[0]
+    except Exception as e:
+        print("album err", album_id, e)
+        return None
+
+    tracks = []
+    try:
+        volumes = getattr(al, "volumes", None) or []
+        for vol in volumes:
+            for t in vol:
+                d = track_to_dict(t)
+                if d:
+                    tracks.append(d)
+    except Exception as e:
+        print("album tracks err", album_id, e)
+
+    return {"title": getattr(al, "title", "") or "Album", "tracks": tracks}
+
+
+# ---------- API ----------
+
+@app.get("/api/status")
+async def api_status():
+    return {
+        "engine": "yandex-full" if client else "none",
+        "yandex_ready": client is not None,
+        "bot_username": BOT_USERNAME,
+    }
+
+
+@app.get("/api/search")
+async def api_search(q: str = ""):
+    if not client:
+        raise HTTPException(503, "Yandex not ready")
+    try:
+        tracks = await run_in_threadpool(do_search, q)
+        return {"results": [track_to_dict(t) for t in tracks if t]}
+    except Exception as e:
+        print("search err", e)
+        raise HTTPException(500, str(e))
+
+
+@app.get("/api/mix")
+async def api_mix(seeds: str = "", artists: str = ""):
+    if not client:
+        raise HTTPException(503, "Yandex not ready")
+    try:
+        tracks = await run_in_threadpool(do_mix, seeds, artists)
+        return {"results": [track_to_dict(t) for t in tracks if t]}
+    except Exception as e:
+        print("mix err", e)
+        raise HTTPException(500, str(e))
+
+
+@app.get("/api/lyrics")
+async def api_lyrics(track_id: str):
+    if not client:
+        raise HTTPException(503, "Yandex not ready")
+    try:
+        text = await run_in_threadpool(get_lyrics, track_id)
+        return {"lyrics": text or "Текст не найден"}
+    except Exception as e:
+        print("lyrics endpoint err", e)
+        return {"lyrics": "Текст не найден"}
+
+
+@app.get("/api/artist")
+async def api_artist(artist_id: str):
+    if not client:
+        raise HTTPException(503, "Yandex not ready")
+    try:
+        data = await run_in_threadpool(get_artist, artist_id)
+        if not data:
+            raise HTTPException(404, "not found")
+        return data
+    except HTTPException:
+        raise
+    except Exception as e:
+        print("artist endpoint err", e)
+        raise HTTPException(500, str(e))
+
+
+@app.get("/api/album")
+async def api_album(album_id: str):
+    if not client:
+        raise HTTPException(503, "Yandex not ready")
+    try:
+        data = await run_in_threadpool(get_album, album_id)
+        if not data:
+            raise HTTPException(404, "not found")
+        return data
+    except HTTPException:
+        raise
+    except Exception as e:
+        print("album endpoint err", e)
+        raise HTTPException(500, str(e))
+
+
+@app.get("/api/stream")
+async def api_stream(track_id: str, request: Request):
+    if not client:
+        raise HTTPException(503, "Yandex not ready")
+    link = await run_in_threadpool(get_direct_link, track_id)
+    if not link:
+        raise HTTPException(404, "No stream link")
+
+    range_header = request.headers.get("range")
+    headers = {}
+    if range_header:
+        headers["Range"] = range_header
+
+    cl = httpx.AsyncClient(timeout=60)
+    try:
+        req = cl.build_request("GET", link, headers=headers)
+        resp = await cl.send(req, stream=True)
+    except Exception as e:
+        await cl.aclose()
+        raise HTTPException(500, f"Stream error: {e}")
+
+    async def gen():
+        try:
+            async for chunk in resp.aiter_bytes(65536):
+                yield chunk
+        finally:
+            try:
+                await resp.aclose()
+            except Exception:
+                pass
+            try:
+                await cl.aclose()
+            except Exception:
+                pass
+
+    out_headers = {}
+    for h in ["content-length", "content-range", "accept-ranges"]:
+        if h in resp.headers:
+            out_headers[h] = resp.headers[h]
+
+    return StreamingResponse(
+        gen(),
+        status_code=resp.status_code,
+        media_type=resp.headers.get("content-type", "audio/mpeg"),
+        headers=out_headers,
+    )
+
+
+@app.post("/api/send_to_tg")
+async def api_send_to_tg(request: Request):
+    if not client:
+        raise HTTPException(503, "Yandex not ready")
+    data = await request.json()
+    track_id = data.get("track_id")
+    chat_id = data.get("chat_id")
+    title = data.get("title", "Track")
+    artist = data.get("artist", "Artist")
+    cover = data.get("cover")
+    duration = data.get("duration", 0)
+
+    link = await run_in_threadpool(get_direct_link, track_id)
+    if not link:
+        raise HTTPException(404, "No stream link")
+
+    try:
+        async with httpx.AsyncClient(timeout=120) as cl:
+            r = await cl.get(link)
+            r.raise_for_status()
+            audio_bytes = r.content
+    except Exception as e:
+        raise HTTPException(500, f"Download failed: {e}")
+
+    files = {"audio": ("track.mp3", audio_bytes, "audio/mpeg")}
+    form = {
+        "chat_id": str(chat_id),
+        "title": title,
+        "performer": artist,
+        "duration": str(int(duration)),
+    }
+
+    if cover:
+        try:
+            async with httpx.AsyncClient(timeout=30) as cl:
+                r = await cl.get(cover)
+                if r.status_code == 200 and len(r.content) < 200 * 1024:
+                    files["thumbnail"] = ("cover.jpg", r.content, "image/jpeg")
+        except Exception:
+            pass
+
+    print(f"Sending audio to {chat_id}")
+    try:
+        async with httpx.AsyncClient(timeout=180) as cl:
+            r = await cl.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendAudio",
+                data=form,
+                files=files,
+            )
+            result = r.json()
+            print(f"sendAudio response: {result.get('ok')}")
+            if not result.get("ok"):
+                raise HTTPException(500, f"TG error: {result}")
+            return result
+    except httpx.HTTPError as e:
+        raise HTTPException(500, str(e))
+
+
+# ---------- ROOMS ----------
+
+@app.post("/api/room")
+async def api_room_create(request: Request):
+    data = await request.json()
+    room_id = uuid.uuid4().hex[:10]
+    rooms[room_id] = {"id": room_id, "state": data, "clients": set()}
+    link = f"https://t.me/{BOT_USERNAME}?startapp=room_{room_id}"
+    return {"room_id": room_id, "link": link}
+
+
+@app.get("/api/room/{room_id}")
+async def api_room_get(room_id: str):
+    room = rooms.get(room_id)
+    if not room:
+        raise HTTPException(404, "Room not found")
+    return {"room_id": room_id, "state": room["state"]}
+
+
+@app.websocket("/ws/{room_id}")
+async def ws_room(websocket: WebSocket, room_id: str):
+    room = rooms.get(room_id)
+    if not room:
+        await websocket.close(code=4404)
+        return
+    await websocket.accept()
+    room["clients"].add(websocket)
+
+    async def broadcast(payload, exclude=None):
+        for c in list(room["clients"]):
+            if c is exclude:
+                continue
+            try:
+                await c.send_json(payload)
+            except Exception:
+                pass
+
+    try:
+        await websocket.send_json({"type": "clients", "clients": len(room["clients"])})
+        await broadcast({"type": "clients", "clients": len(room["clients"])}, exclude=websocket)
+
+        async for msg in websocket.iter_text():
+            try:
+                data = json.loads(msg)
+            except Exception:
+                continue
+            if data.get("type") == "state_update":
+                room["state"] = data.get("state")
+                await broadcast(
+                    {"type": "state", "state": room["state"], "clients": len(room["clients"])},
+                    exclude=websocket,
+                )
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        print("ws err", e)
+    finally:
+        room["clients"].discard(websocket)
+        await broadcast({"type": "clients", "clients": len(room["clients"])})
+
+
+# ---------- TELEGRAM BOT ----------
 
 async def tg_get_me():
     global BOT_USERNAME
     if not BOT_TOKEN:
         return
     try:
-        async with httpx.AsyncClient(timeout=10.0) as hc:
-            r = await hc.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getMe")
+        async with httpx.AsyncClient(timeout=20) as cl:
+            r = await cl.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getMe")
             data = r.json()
-            if data.get("ok") and data.get("result", {}).get("username"):
+            if data.get("ok"):
                 BOT_USERNAME = data["result"]["username"]
-                print("Bot username:", BOT_USERNAME)
+                print(f"Bot username: {BOT_USERNAME}")
     except Exception as e:
-        print("getMe error:", e)
+        print("tg_get_me err", e)
 
 
-async def tg_set_menu_button():
-    if not BOT_TOKEN:
+async def set_chat_menu_button():
+    if not BOT_TOKEN or not WEBAPP_URL:
         return
     try:
-        async with httpx.AsyncClient(timeout=15.0) as hc:
-            r = await hc.post(
+        async with httpx.AsyncClient(timeout=20) as cl:
+            r = await cl.post(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/setChatMenuButton",
                 json={
                     "menu_button": {
                         "type": "web_app",
-                        "text": "Open MusicGram",
+                        "text": "MusicGram",
                         "web_app": {"url": WEBAPP_URL},
                     }
                 },
             )
-            print("setChatMenuButton:", r.status_code)
+            print("setChatMenuButton:", r.text[:200])
     except Exception as e:
-        print("setChatMenuButton error:", e)
+        print("setChatMenuButton err", e)
 
 
-async def tg_send_start(chat_id):
+async def send_welcome(chat_id):
     try:
-        async with httpx.AsyncClient(timeout=15.0) as hc:
-            await hc.post(
+        async with httpx.AsyncClient(timeout=20) as cl:
+            await cl.post(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
                 json={
                     "chat_id": chat_id,
-                    "text": "Tap the button below to open MusicGram:",
+                    "text": "Привет! Открой MusicGram и слушай музыку:",
                     "reply_markup": {
                         "inline_keyboard": [[
-                            {"text": "Open MusicGram", "web_app": {"url": WEBAPP_URL}}
+                            {"text": "Открыть MusicGram", "web_app": {"url": WEBAPP_URL}}
                         ]]
                     },
                 },
             )
     except Exception as e:
-        print("sendMessage error:", e)
+        print("welcome err", e)
 
 
-async def tg_answer_inline(inline_query_id, query):
-    print("Inline query:", query)
+async def answer_inline(iq):
+    query = (iq.get("query") or "").strip()
+    iq_id = iq["id"]
     results = []
-    if client:
+    if query:
         try:
-            tracks = await run_in_threadpool(do_search, query, 15)
-            print("Inline found:", len(tracks))
-            for t in tracks[:10]:
-                try:
-                    direct = await run_in_threadpool(do_get_direct_url, t["id"])
-                except Exception as e:
-                    print("inline direct err:", e)
-                    direct = None
-                tid = str(t["id"])
-                if direct and direct.startswith("http"):
-                    results.append({
-                        "type": "audio",
-                        "id": tid,
-                        "audio_url": direct,
-                        "title": t["title"],
-                        "performer": t["artist"],
-                        "caption": f'{t["title"]} - {t["artist"]}',
-                        "thumb_url": t.get("cover") or "https://via.placeholder.com/200",
-                        "reply_markup": {
-                            "inline_keyboard": [[
-                                {"text": "Open in MusicGram", "web_app": {"url": WEBAPP_URL}}
-                            ]]
-                        }
-                    })
-                else:
-                    results.append({
-                        "type": "article",
-                        "id": tid,
-                        "title": t["title"],
-                        "description": t["artist"],
-                        "thumb_url": t.get("cover") or "https://via.placeholder.com/200",
-                        "input_message_content": {"message_text": f'{t["title"]} - {t["artist"]}'},
-                        "reply_markup": {
-                            "inline_keyboard": [[
-                                {"text": "Open in MusicGram", "web_app": {"url": WEBAPP_URL}}
-                            ]]
-                        }
-                    })
+            tracks = await run_in_threadpool(do_search, query)
+            for t in tracks[:20]:
+                d = track_to_dict(t)
+                if not d:
+                    continue
+                results.append({
+                    "type": "audio",
+                    "id": d["id"],
+                    "title": d["title"],
+                    "performer": d["artist"],
+                    "audio_url": f"{PUBLIC_BACKEND}/api/stream?track_id={d['id']}",
+                    "audio_duration": int((d.get("duration_ms") or 0) / 1000),
+                })
         except Exception as e:
-            print("inline search error:", e)
-
+            print("inline search err", e)
     try:
-        async with httpx.AsyncClient(timeout=15.0) as hc:
-            r = await hc.post(
+        async with httpx.AsyncClient(timeout=20) as cl:
+            r = await cl.post(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/answerInlineQuery",
                 json={
-                    "inline_query_id": inline_query_id,
+                    "inline_query_id": iq_id,
                     "results": results,
-                    "cache_time": 0,
-                    "is_personal": True,
+                    "cache_time": 30,
                 },
             )
-            print("answerInlineQuery:", r.status_code, r.text[:200])
+            print(f"answerInlineQuery: {r.status_code}")
     except Exception as e:
-        print("answerInlineQuery error:", e)
+        print("inline answer err", e)
 
 
-async def tg_polling_loop():
-    if not BOT_TOKEN:
-        return
-    offset = None
-    await asyncio.sleep(2)
-    await tg_set_menu_button()
+last_update_id = 0
+
+
+async def poll_bot():
+    global last_update_id
     while True:
         try:
-            params = {"timeout": 25, "allowed_updates": ["message", "inline_query"]}
-            if offset is not None:
-                params["offset"] = offset
-            async with httpx.AsyncClient(timeout=35.0) as hc:
-                r = await hc.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates", params=params)
+            async with httpx.AsyncClient(timeout=40) as cl:
+                r = await cl.get(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
+                    params={"offset": last_update_id + 1, "timeout": 25},
+                )
                 data = r.json()
-                for upd in data.get("result", []):
-                    offset = upd["update_id"] + 1
-                    if "inline_query" in upd:
-                        iq = upd["inline_query"]
-                        q = (iq.get("query") or "").strip()
-                        if q:
-                            asyncio.create_task(tg_answer_inline(iq["id"], q))
-                        continue
-                    msg = upd.get("message")
-                    if not msg:
-                        continue
-                    text = (msg.get("text") or "").strip()
-                    chat_id = msg.get("chat", {}).get("id")
-                    if text.startswith("/start") and chat_id:
-                        await tg_send_start(chat_id)
+                if data.get("ok"):
+                    for upd in data["result"]:
+                        last_update_id = upd["update_id"]
+                        if "message" in upd:
+                            msg = upd["message"]
+                            text = msg.get("text", "") or ""
+                            chat_id = msg["chat"]["id"]
+                            if text.startswith("/start"):
+                                await send_welcome(chat_id)
+                        elif "inline_query" in upd:
+                            iq = upd["inline_query"]
+                            print(f"Inline query: {iq.get('query')}")
+                            await answer_inline(iq)
         except asyncio.CancelledError:
-            break
+            raise
         except Exception as e:
-            print("tg polling error:", e)
+            print("poll err", e)
             await asyncio.sleep(3)
+
+
+bot_task = None
 
 
 @app.on_event("startup")
 async def on_startup():
+    global bot_task
     await tg_get_me()
-    asyncio.create_task(tg_polling_loop())
+    await set_chat_menu_button()
+    if BOT_TOKEN:
+        bot_task = asyncio.create_task(poll_bot())
 
 
-@app.post("/api/room")
-async def create_room(payload: dict):
-    room_id = uuid.uuid4().hex[:10]
-    rooms[room_id] = {
-        "state": {
-            "track": payload.get("track"),
-            "queue": payload.get("queue", []),
-            "index": int(payload.get("index", 0) or 0),
-            "is_playing": bool(payload.get("is_playing", False)),
-            "position": float(payload.get("position", 0.0) or 0.0),
-            "updated_at": time.time(),
-        },
-        "clients": set(),
-    }
-    bot = BOT_USERNAME or ""
-    if not bot:
-        raise HTTPException(status_code=500, detail="BOT_USERNAME not initialized")
-    link = f"https://t.me/{bot}?startapp=room_{room_id}"
-    return {"room_id": room_id, "link": link}
-
-
-@app.get("/api/room/{room_id}")
-async def get_room(room_id: str):
-    room = rooms.get(room_id)
-    if not room:
-        raise HTTPException(status_code=404, detail="Room not found")
-    st = dict(room["state"])
-    if st.get("is_playing"):
-        st["position"] = float(st.get("position", 0.0)) + (time.time() - st.get("updated_at", time.time()))
-    st["updated_at"] = time.time()
-    return {"room_id": room_id, "state": st, "clients": len(room["clients"])}
-
-
-@app.websocket("/ws/{room_id}")
-async def ws_room(websocket: WebSocket, room_id: str):
-    await websocket.accept()
-    room = rooms.get(room_id)
-    if not room:
-        await websocket.send_json({"type": "error", "message": "Room not found"})
-        await websocket.close()
-        return
-
-    room["clients"].add(websocket)
-    st = dict(room["state"])
-    if st.get("is_playing"):
-        st["position"] = float(st.get("position", 0.0)) + (time.time() - st.get("updated_at", time.time()))
-    st["updated_at"] = time.time()
-    await websocket.send_json({"type": "state", "state": st, "clients": len(room["clients"])})
-
-    for ws in list(room["clients"]):
-        try:
-            await ws.send_json({"type": "clients", "clients": len(room["clients"])})
-        except Exception:
-            room["clients"].discard(ws)
-
-    try:
-        while True:
-            data = await websocket.receive_json()
-            mtype = data.get("type")
-            if mtype == "state_update":
-                st2 = data.get("state") or {}
-                room["state"].update({
-                    "track": st2.get("track", room["state"]["track"]),
-                    "queue": st2.get("queue", room["state"]["queue"]),
-                    "index": int(st2.get("index", room["state"]["index"])),
-                    "is_playing": bool(st2.get("is_playing", room["state"]["is_playing"])),
-                    "position": float(st2.get("position", room["state"]["position"])),
-                    "updated_at": time.time(),
-                })
-                for ws in list(room["clients"]):
-                    if ws is websocket:
-                        continue
-                    try:
-                        await ws.send_json({"type": "state", "state": room["state"], "clients": len(room["clients"])})
-                    except Exception:
-                        room["clients"].discard(ws)
-            elif mtype == "ping":
-                await websocket.send_json({"type": "pong", "t": time.time()})
-    except WebSocketDisconnect:
-        pass
-    except Exception as e:
-        print("ws error:", e)
-    finally:
-        room["clients"].discard(websocket)
-        for ws in list(room["clients"]):
-            try:
-                await ws.send_json({"type": "clients", "clients": len(room["clients"])})
-            except Exception:
-                room["clients"].discard(ws)
-
-
-@app.get("/")
-def root():
-    return {"status": "ok", "engine": "yandex-full", "docs": "/docs", "status_endpoint": "/api/status"}
-
-
-@app.get("/api/status")
-def status():
-    return {
-        "engine": "yandex-full",
-        "yandex_ready": client is not None,
-        "yandex_token_set": bool(YANDEX_TOKEN),
-        "bot_token_set": bool(BOT_TOKEN),
-        "bot_username": BOT_USERNAME or "",
-        "webapp_url": WEBAPP_URL,
-    }
-
-
-@app.get("/api/search")
-async def search_songs(q: str):
-    results = await run_in_threadpool(do_search, q, 50)
-    return {"results": results}
-
-
-@app.get("/api/stream")
-async def stream_audio(track_id: int, request: Request):
-    try:
-        direct_url = await run_in_threadpool(do_get_direct_url, track_id)
-        range_header = request.headers.get("range", "bytes=0-")
-        headers = {"Range": range_header, "User-Agent": "Mozilla/5.0"}
-        hc = httpx.AsyncClient(timeout=40.0, follow_redirects=True)
-        req = hc.build_request("GET", direct_url, headers=headers)
-        resp = await hc.send(req, stream=True)
-        out_headers = {
-            "Accept-Ranges": "bytes",
-            "Content-Type": resp.headers.get("content-type", "audio/mpeg"),
-            "Access-Control-Allow-Origin": "*",
-        }
-        if "content-range" in resp.headers:
-            out_headers["Content-Range"] = resp.headers["content-range"]
-        if "content-length" in resp.headers:
-            out_headers["Content-Length"] = resp.headers["content-length"]
-
-        async def stream_gen():
-            try:
-                async for chunk in resp.aiter_bytes():
-                    yield chunk
-            finally:
-                await resp.aclose()
-                await hc.aclose()
-
-        return StreamingResponse(stream_gen(), status_code=resp.status_code, headers=out_headers)
-    except Exception as e:
-        print("Stream error:", e)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/api/lyrics")
-async def get_lyrics(track_id: int):
-    text = await run_in_threadpool(do_get_lyrics, track_id)
-    return {"lyrics": text or "Lyrics not found"}
-
-
-@app.get("/api/artist")
-async def get_artist(artist_id: int):
-    data = await run_in_threadpool(do_artist, artist_id)
-    if not data:
-        raise HTTPException(status_code=404, detail="Artist not found")
-    return data
-
-
-@app.get("/api/album")
-async def get_album(album_id: int):
-    data = await run_in_threadpool(do_album, album_id)
-    if not data:
-        raise HTTPException(status_code=404, detail="Album not found")
-    return data
-
-
-@app.get("/api/mix")
-async def mix_songs(seeds: str = "", artists: str = ""):
-    results = await run_in_threadpool(do_mix, seeds, artists)
-    return {"results": results}
-
-
-@app.post("/api/send_to_tg")
-async def send_to_tg(payload: dict):
-    if not BOT_TOKEN:
-        raise HTTPException(status_code=500, detail="BOT_TOKEN not configured")
-    track_id = payload.get("track_id")
-    title = payload.get("title", "Track")
-    artist = payload.get("artist", "Artist")
-    cover = payload.get("cover", "")
-    chat_id = payload.get("chat_id")
-    duration = payload.get("duration")
-    if not track_id or not chat_id:
-        raise HTTPException(status_code=400, detail="track_id and chat_id required")
-    try:
-        direct_url = await run_in_threadpool(do_get_direct_url, int(track_id))
-        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as hc:
-            audio_resp = await hc.get(direct_url, headers={"User-Agent": "Mozilla/5.0"})
-            audio_resp.raise_for_status()
-            audio_bytes = audio_resp.content
-            print(f"Sending audio to {chat_id}, size={len(audio_bytes)} bytes")
-
-            files = {"audio": (f"{artist} - {title}.mp3", audio_bytes, "audio/mpeg")}
-            if cover and cover.startswith("http"):
-                try:
-                    th_resp = await hc.get(cover)
-                    if th_resp.status_code == 200:
-                        files["thumbnail"] = ("cover.jpg", th_resp.content, "image/jpeg")
-                except Exception:
-                    pass
-
-            data = {"chat_id": str(chat_id), "title": title, "performer": artist}
-            if duration:
-                try:
-                    data["duration"] = int(duration)
-                except Exception:
-                    pass
-            tg_resp = await hc.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendAudio",
-                data=data,
-                files=files,
-            )
-            tg_data = tg_resp.json()
-            print("sendAudio response:", tg_data)
-            if not tg_data.get("ok"):
-                raise HTTPException(status_code=500, detail=str(tg_data))
-            return {"status": "sent"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        print("Telegram send error:", e)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/ping")
-def ping():
-    return {"status": "alive", "engine": "yandex-full"}
-
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+@app.on_event("shutdown")
+async def on_shutdown():
+    if bot_task:
+        bot_task.cancel()=8000)
