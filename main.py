@@ -103,7 +103,7 @@ def track_to_dict(track):
     }
 
 
-# ---------- YANDEX SEARCH / STREAM ----------
+# ---------- YANDEX ----------
 
 def _fetch_track(track_id):
     ids_to_try = []
@@ -174,7 +174,6 @@ def do_search(query: str):
                 seen.add(tid)
                 results.append(t)
 
-    # 1) exact match
     try:
         r = client.search(query, type_="track")
         if r and r.tracks and r.tracks.results:
@@ -182,7 +181,6 @@ def do_search(query: str):
     except Exception as e:
         print("search step1 err", query, e)
 
-    # 2) last word
     if len(words) > 1 and len(results) < 10:
         try:
             r = client.search(words[-1], type_="track")
@@ -191,7 +189,6 @@ def do_search(query: str):
         except Exception as e:
             print("search step2 err", e)
 
-    # 3) artist + tracks
     if len(results) < 10:
         try:
             r = client.search(words[0], type_="artist")
@@ -206,7 +203,6 @@ def do_search(query: str):
         except Exception as e:
             print("direct search err", e)
 
-    # 4) word combinations
     if len(results) < 10 and len(words) > 1:
         for i in range(len(words)):
             for j in range(i + 2, len(words) + 1):
@@ -223,10 +219,11 @@ def do_search(query: str):
     return results[:40]
 
 
-def do_mix(seeds_csv, artists_csv):
+def do_mix(seeds_csv, artists_csv, exclude_csv=""):
     seeds = [s.strip() for s in (seeds_csv or "").split(",") if s.strip()]
     user_artists_raw = [a.strip() for a in (artists_csv or "").split(",") if a.strip()]
     user_artists = {a.lower() for a in user_artists_raw}
+    exclude = {e.strip() for e in (exclude_csv or "").split(",") if e.strip()}
 
     if not seeds and not user_artists:
         return []
@@ -243,7 +240,7 @@ def do_mix(seeds_csv, artists_csv):
                 continue
             for t in similar or []:
                 tid = str(getattr(t, "id", ""))
-                if not tid:
+                if not tid or tid in exclude:
                     continue
                 t_artists = getattr(t, "artists", []) or []
                 artist_lower = (t_artists[0].name.lower()
@@ -258,6 +255,8 @@ def do_mix(seeds_csv, artists_csv):
 
     candidates = []
     for tid, h in hits.items():
+        if tid in exclude:
+            continue
         is_known_artist = h["artist_lower"] in user_artists
         is_consensus = h["count"] >= 2
         if is_known_artist or is_consensus:
@@ -270,6 +269,9 @@ def do_mix(seeds_csv, artists_csv):
                 tracks = getattr(res, "tracks", None)
                 results = getattr(tracks, "results", None) or []
                 for t in results[:10]:
+                    tid = str(getattr(t, "id", ""))
+                    if not tid or tid in exclude:
+                        continue
                     t_artists = getattr(t, "artists", []) or []
                     artist_lower = (t_artists[0].name.lower()
                                     if t_artists and getattr(t_artists[0], "name", None) else "")
@@ -406,11 +408,11 @@ async def api_search(q: str = ""):
 
 
 @app.get("/api/mix")
-async def api_mix(seeds: str = "", artists: str = ""):
+async def api_mix(seeds: str = "", artists: str = "", exclude: str = ""):
     if not client:
         raise HTTPException(503, "Yandex not ready")
     try:
-        tracks = await run_in_threadpool(do_mix, seeds, artists)
+        tracks = await run_in_threadpool(do_mix, seeds, artists, exclude)
         return {"results": [track_to_dict(t) for t in tracks if t]}
     except Exception as e:
         print("mix err", e)
@@ -628,7 +630,7 @@ async def ws_room(websocket: WebSocket, room_id: str):
         await broadcast({"type": "clients", "clients": len(room["clients"])})
 
 
-# ---------- TELEGRAM BOT ----------
+# ---------- TELEGRAM ----------
 
 async def tg_get_me():
     global BOT_USERNAME
